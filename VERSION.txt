@@ -1,5 +1,23 @@
-SyslogAudit v3.1
-Release: 2026-11-05
+SyslogAudit v3.2
+Release: 2026-11-10
+
+# 相对 v3.1 的增量改进（v3.2）
+
+## 1. 域名解析 worker 事件忙等修复（单核 100% CPU 空转，核心）
+- 现象：服务运行一段时间后单核 CPU 持续被占满，`domain_resolver` 线程空转。
+- 根因：`threading.Event` 只 `set()` 不 `clear()`，导致 `wait()` 立即返回，形成纯忙循环。
+- 修复：`wait()` 前先 `clear()`；熔断分支改用 `sleep` 等待，不再依赖已置位的事件。
+- 效果：单核占用由 100% 降至约 7%。
+
+## 2. 域名解析查询开销
+- 配置项（base/token/并发/开关）合并为一次读取 + 5 秒 TTL 缓存，不再每个域名查 4 次库。
+- 已解析域名新增内存命中表（24 小时，随缓存清理），重复域名不再查库；每轮限量 1000 个域名。
+- 复用模块级线程池，缓存查询改为批量 `IN` 查询，并发上限 32。
+
+## 3. 只读连接与聚合写入
+- `db.py`：`get_setting()` / `cache_lookup()` 改用线程本地只读连接复用——Windows 下打开 4.8G 数据库的连接开销明显，采样显示约占总 CPU 一半。
+- `db.py`：聚合表（`hourly_total`/`min10_total`/`hourly_app`/`hourly_host_cat`/`hourly_domain`/`app_categories`/`hourly_device`）维护改为 `executemany` 批量提交，减少高峰期的语句解析与参数绑定开销。
+- `db.py`：`get_setting()` 的建表语句只执行一次。
 
 # 相对 v3.0 的增量改进（v3.1）
 
