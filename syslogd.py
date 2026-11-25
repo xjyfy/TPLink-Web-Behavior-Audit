@@ -74,10 +74,9 @@ def _handle_message(message, device_from_pkt, pkt_ts, raw_text, device_ip):
         ts = datetime.now()
     ts_s = parser.iso(ts)
 
-    # DHCP 不进日志表，只更新终端 MAC->IP 映射
+    # DHCP 日志入库（供"设备管理日志"页查看），同时维护终端 MAC->IP 映射
     if fields.get('event_type') == 'dhcp':
         db.upsert_host(fields.get('mac'), fields.get('assigned_ip'), ts_s)
-        return None
 
     rec = {
         'ts': ts_s,
@@ -232,23 +231,46 @@ def _excluded_watch():
         time.sleep(2)
 
 
+def is_busy():
+    """是否有待入库的数据（接收队列非空）。供后台回填/清理判断是否该让路。"""
+    return _RX_QUEUE.qsize() > 0
+
+
 def _worker():
-    """消费 _RX_QUEUE：解析 + 攒批批量入库，分离接收与写库，避免高峰 UDP 缓冲溢出。"""
-    batch = []
+    """消费 _RX_QUEUE：解析 + 攒批批量入库，分离接收与写库，避免高峰 UDP 缓冲溢出。
+
+    写库失败（database is locked 等）时保留本批、退避后重试，不丢弃已收到的日志；
+    单条解析异常只跳过该条，不影响整批。
+    """
+    pending = []
     while True:
+        item = None
         try:
-            item = _RX_QUEUE.get()
-            rec = _handle_message(*item)
-            if rec is not None:
-                batch.append(rec)
-            if len(batch) >= _RX_BATCH or (_RX_QUEUE.qsize() == 0 and batch):
-                db.insert_many(batch)
-                _RX_STATS['processed'] += len(batch)
-                _RX_STATS['batches'] += 1
-                batch = []
+            item = _RX_QUEUE.get(timeout=0.5)
+        except queue.Empty:
+            pass
+
+        if item is not None:
+            try:
+                rec = _handle_message(*item)
+                if rec is not None:
+                    pending.append(rec)
+            except Exception as e:
+                print("[syslog] 单条解析异常（跳过该条）:", e)
+
+        if not pending:
+            continue
+        # 队列里还有数据且本批未满时继续攒批，减少事务次数
+        if item is not None and len(pending) < _RX_BATCH and not _RX_QUEUE.empty():
+            continue
+        try:
+            db.insert_many(pending)
+            _RX_STATS['processed'] += len(pending)
+            _RX_STATS['batches'] += 1
+            pending = []
         except Exception as e:
-            print("[syslog] worker 处理异常:", e)
-            batch = []  # 避免异常导致本批残留重复入库
+            print("[syslog] worker 写库失败，%d 条保留待重试:" % len(pending), e)
+            time.sleep(0.5)
 
 
 def run():

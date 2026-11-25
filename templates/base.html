@@ -12,6 +12,7 @@
   <div class="brand">网络日志分析 <span class="ver">{{ config.APP_VERSION }}</span></div>
   <a href="{{ url_for('dashboard') }}" class="{{ 'active' if request.path=='/dashboard' }}">总览</a>
   <a href="{{ url_for('logs_page') }}" class="{{ 'active' if request.path=='/logs' }}">日志查询</a>
+  <a href="{{ url_for('device_logs_page') }}" class="{{ 'active' if request.path=='/device-logs' }}">设备管理日志</a>
   <a href="{{ url_for('hosts_page') }}" class="{{ 'active' if request.path=='/hosts' }}">终端管理</a>
   <a href="{{ url_for('devices_page') }}" class="{{ 'active' if request.path=='/devices' }}">设备列表</a>
   <a href="{{ url_for('export_page') }}" class="{{ 'active' if request.path=='/export' }}">导出与清理</a>
@@ -28,6 +29,6 @@
 {% block body %}{% endblock %}
 </main>
 <script src="{{ url_for('static', filename='charts.js') }}?v=14"></script>
-<script src="{{ url_for('static', filename='app.js') }}?v=20"></script>
+<script src="{{ url_for('static', filename='app.js') }}?v=22"></script>
 </body>
 </html>
