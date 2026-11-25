@@ -17,6 +17,40 @@ _WRITE_LOCK = threading.Lock()
 # 日志清理分批大小：每批单独事务、批间释放写锁，避免长时间持锁阻塞入库
 _PRUNE_BATCH = 20000
 
+# 入库分流口径：这两类留在 logs（行为审计 / 上网行为），其余全部进 sys_logs（设备管理日志）
+_SYS_EXCLUDE_MODULES = ('behavior_ctl', 'web_usage')
+
+_SYS_INSERT = """INSERT INTO sys_logs
+    (ts, device_name, device_ip, module, level, event_type, host_ip, mac,
+     assigned_ip, url, domain, raw)
+    VALUES (:ts,:device_name,:device_ip,:module,:level,:event_type,:host_ip,:mac,
+            :assigned_ip,:url,:domain,:raw)"""
+
+_LOG_INSERT = """INSERT INTO logs
+    (ts, device_name, device_ip, module, level, raw, usergroup, host_ip,
+     mac, assigned_ip, event_type, web_group, url, domain,
+     app_category, app_name, dns_query)
+    VALUES (:ts,:device_name,:device_ip,:module,:level,:raw,:usergroup,:host_ip,
+            :mac,:assigned_ip,:event_type,:web_group,:url,:domain,
+            :app_category,:app_name,:dns_query)"""
+
+
+def _is_sys_rec(rec):
+    """非行为/非上网行为的记录 -> 设备管理日志（sys_logs）。"""
+    return (rec.get('module') or '') not in _SYS_EXCLUDE_MODULES
+
+
+def _sys_rec(rec):
+    """抽取 sys_logs 需要的列（logs 的其余字段该表不存）。"""
+    return {
+        'ts': rec.get('ts'), 'device_name': rec.get('device_name'),
+        'device_ip': rec.get('device_ip'), 'module': rec.get('module'),
+        'level': rec.get('level'), 'event_type': rec.get('event_type'),
+        'host_ip': rec.get('host_ip'), 'mac': rec.get('mac'),
+        'assigned_ip': rec.get('assigned_ip'), 'url': rec.get('url'),
+        'domain': rec.get('domain'), 'raw': rec.get('raw'),
+    }
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,6 +84,29 @@ CREATE INDEX IF NOT EXISTS idx_ts_appname ON logs(ts, app_name);
 CREATE INDEX IF NOT EXISTS idx_ts_host ON logs(ts, host_ip);
 CREATE INDEX IF NOT EXISTS idx_ts_event ON logs(ts, event_type);
 CREATE INDEX IF NOT EXISTS idx_ts_appcat ON logs(ts, app_category);
+
+-- 设备管理日志（设备系统日志）独立表：
+-- logs 只保留行为审计(behavior_ctl)与上网行为(web_usage)两类，
+-- 其余（DHCP、Portal 模板下载、Web 登录、重启等）全部落这张小表，
+-- 查询只需扫几十到几千行，避免在千万级的 logs 上做 NOT IN 全表过滤。
+CREATE TABLE IF NOT EXISTS sys_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  device_name TEXT,
+  device_ip TEXT,
+  module TEXT,
+  level TEXT,
+  event_type TEXT,
+  host_ip TEXT,
+  mac TEXT,
+  assigned_ip TEXT,
+  url TEXT,
+  domain TEXT,
+  raw TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sys_ts ON sys_logs(ts);
+CREATE INDEX IF NOT EXISTS idx_sys_module ON sys_logs(module);
+CREATE INDEX IF NOT EXISTS idx_sys_event ON sys_logs(ts, event_type);
 
 CREATE TABLE IF NOT EXISTS admin (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -376,22 +433,43 @@ _MIN10_SQL = ("strftime('%Y-%m-%d %H', ts) || ':' || "
               "printf('%02d', (CAST(strftime('%M', ts) AS INTEGER) / 10) * 10)")
 
 
-def insert_log(rec):
-    """rec: dict with normalized fields + ts + device_name/ip/module/level/raw."""
-    with _WRITE_LOCK:
-        c = _conn()
-        try:
-            c.execute("""INSERT INTO logs
-                (ts, device_name, device_ip, module, level, raw, usergroup, host_ip,
-                 mac, assigned_ip, event_type, web_group, url, domain,
-                 app_category, app_name, dns_query)
-                VALUES (:ts,:device_name,:device_ip,:module,:level,:raw,:usergroup,:host_ip,
-                        :mac,:assigned_ip,:event_type,:web_group,:url,:domain,
-                        :app_category,:app_name,:dns_query)""", rec)
-            _agg_insert(c, rec)
-            c.commit()
-        finally:
-            c.close()
+def _is_locked(e):
+    """判断是否为 SQLite 写锁冲突（可退避重试），而不是语句/约束错误。"""
+    return isinstance(e, sqlite3.OperationalError) and 'locked' in str(e).lower()
+
+
+def insert_log(rec, retries=4):
+    """rec: dict with normalized fields + ts + device_name/ip/module/level/raw。
+
+    写锁冲突（其它连接/进程正在写、回填、checkpoint）时用短等待反复重试，
+    而不是长时间阻塞或直接丢日志。
+    """
+    last = None
+    for attempt in range(retries):
+        with _WRITE_LOCK:
+            c = _conn()
+            try:
+                c.execute("PRAGMA busy_timeout=3000")  # 短等待，快速失败后由上层重试
+                if _is_sys_rec(rec):
+                    c.execute(_SYS_INSERT, _sys_rec(rec))
+                else:
+                    c.execute(_LOG_INSERT, rec)
+                    _agg_insert(c, rec)
+                c.commit()
+                return
+            except sqlite3.OperationalError as e:
+                try:
+                    c.rollback()
+                except Exception:
+                    pass
+                if not _is_locked(e) or attempt == retries - 1:
+                    raise
+                last = e
+            finally:
+                c.close()
+        time.sleep(0.5 * (2 ** attempt))
+    if last:
+        raise last
 
 
 def _agg_insert(c, rec):
@@ -438,21 +516,42 @@ def _agg_insert(c, rec):
                   (rec.get('ts'), rec.get('host_ip'), rec.get('ts')))
 
 
-def insert_many(rows):
-    with _WRITE_LOCK:
-        c = _conn()
-        try:
-            c.executemany("""INSERT INTO logs
-                (ts, device_name, device_ip, module, level, raw, usergroup, host_ip,
-                 mac, assigned_ip, event_type, web_group, url, domain,
-                 app_category, app_name, dns_query)
-                VALUES (:ts,:device_name,:device_ip,:module,:level,:raw,:usergroup,:host_ip,
-                        :mac,:assigned_ip,:event_type,:web_group,:url,:domain,
-                        :app_category,:app_name,:dns_query)""", rows)
-            _agg_insert_many(c, rows)
-            c.commit()
-        finally:
-            c.close()
+def insert_many(rows, retries=4):
+    """按 module 分流：行为/上网行为进 logs（并维护汇总表），其余进 sys_logs。
+    设备日志量很小，通常 sys_rows 为空，几乎不增加写开销。
+
+    写锁冲突时用短等待反复重试，避免整批日志因一次 database is locked 被丢弃。
+    """
+    log_rows = [r for r in rows if not _is_sys_rec(r)]
+    sys_rows = [r for r in rows if _is_sys_rec(r)]
+    if not log_rows and not sys_rows:
+        return
+    last = None
+    for attempt in range(retries):
+        with _WRITE_LOCK:
+            c = _conn()
+            try:
+                c.execute("PRAGMA busy_timeout=3000")  # 短等待，快速失败后由上层重试
+                if log_rows:
+                    c.executemany(_LOG_INSERT, log_rows)
+                    _agg_insert_many(c, log_rows)
+                if sys_rows:
+                    c.executemany(_SYS_INSERT, [_sys_rec(r) for r in sys_rows])
+                c.commit()
+                return
+            except sqlite3.OperationalError as e:
+                try:
+                    c.rollback()
+                except Exception:
+                    pass
+                if not _is_locked(e) or attempt == retries - 1:
+                    raise
+                last = e
+            finally:
+                c.close()
+        time.sleep(0.4 * (2 ** attempt))
+    if last:
+        raise last
 
 
 def _agg_insert_many(c, rows):
@@ -604,6 +703,100 @@ def query_logs_all(start=None, end=None, host_ip=None, event_type=None,
     return [dict(r) for r in rows]
 
 
+# ---------- 设备管理日志（设备系统日志） ----------
+# 该页数据来自 sys_logs 表：入库时已把非行为/非上网行为的记录分流进来，
+# 所以这里不再需要 NOT IN 排除条件，查询只扫这张小表。
+def _build_syslog_where(start=None, end=None, keyword=None, module=None, event_type=None):
+    """构造设备管理日志查询的 WHERE 与参数。"""
+    where, params = [], []
+    if start:
+        where.append("ts >= ?"); params.append(start)
+    if end:
+        where.append("ts <= ?"); params.append(end)
+    if module:
+        where.append("module = ?"); params.append(module)
+    if event_type:
+        where.append("event_type = ?"); params.append(event_type)
+    if keyword:
+        where.append("(raw LIKE ? OR host_ip LIKE ? OR assigned_ip LIKE ? OR mac LIKE ?)")
+        k = '%' + keyword + '%'
+        params += [k, k, k, k]
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    return w, params
+
+
+def query_system_logs(start=None, end=None, keyword=None, module=None,
+                      event_type=None, page=1, size=50):
+    """设备管理日志分页查询，返回 (total, rows)。"""
+    w, params = _build_syslog_where(start, end, keyword, module, event_type)
+    c = _conn()
+    try:
+        total = c.execute(f"SELECT COUNT(*) n FROM sys_logs {w}", params).fetchone()['n']
+        rows = c.execute(f"""SELECT ts, device_name, device_ip, module, level, event_type,
+            host_ip, mac, assigned_ip, url, domain, raw
+            FROM sys_logs {w} ORDER BY id DESC LIMIT ? OFFSET ?""",
+            params + [size, (page - 1) * size]).fetchall()
+    finally:
+        c.close()
+    return total, [dict(r) for r in rows]
+
+
+def system_log_modules():
+    """设备管理日志中近 7 天实际出现过的 module，用于筛选下拉。"""
+    c = _ro_conn()
+    rows = c.execute("""SELECT module, COUNT(*) n FROM sys_logs
+        WHERE ts >= datetime('now','localtime','-7 days')
+        GROUP BY module ORDER BY n DESC""").fetchall()
+    return [dict(r) for r in rows]
+
+
+def migrate_sys_logs_if_needed(days=None):
+    """一次性把 logs 中"非行为审计/非上网行为"的记录搬进 sys_logs，并从 logs 删除。
+
+    整段在一个写事务内完成：中途失败整体回滚，重跑不会产生重复行；
+    完成后写 settings 标记，之后启动不再执行。返回搬移条数（已迁移过返回 0）。
+    """
+    days = days or config.KEEP_DAYS
+    c = _conn()
+    try:
+        try:
+            done = c.execute("SELECT v FROM settings WHERE k='sys_logs_migrated'").fetchone()
+        except sqlite3.OperationalError:
+            done = None
+        if done and done['v'] == '1':
+            return 0
+        cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+        exc, web = _SYS_EXCLUDE_MODULES
+        c.isolation_level = None          # 手动控制事务边界
+        c.execute("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("BEGIN IMMEDIATE")
+        cur = c.execute("""INSERT INTO sys_logs
+            (ts, device_name, device_ip, module, level, event_type,
+             host_ip, mac, assigned_ip, url, domain, raw)
+            SELECT ts, device_name, device_ip, module, level, event_type,
+                   host_ip, mac, assigned_ip, url, domain, raw
+            FROM logs
+            WHERE (module IS NULL OR module NOT IN (?,?)) AND ts >= ?""",
+            (exc, web, cutoff))
+        moved = cur.rowcount
+        cur2 = c.execute("""DELETE FROM logs
+            WHERE (module IS NULL OR module NOT IN (?,?)) AND ts >= ?""",
+            (exc, web, cutoff))
+        removed = cur2.rowcount
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sys_logs_migrated','1')")
+        c.execute("COMMIT")
+        print('[migrate] 搬入 sys_logs %d 条，从 logs 删除 %d 条' % (moved, removed))
+        return moved
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        c.close()
+
+
 def summary():
     c = _conn()
     today = datetime.now().strftime('%Y-%m-%d')
@@ -727,67 +920,153 @@ def _recalc_min10(c, min10):
         GROUP BY host_ip""", (min10, lo, hi))
 
 
-def backfill_hourly():
-    """服务启动时后台执行一次：用 logs 回填 hourly/min10 汇总表（幂等）。
-    只回填最近 72 小时（增量已在维护，重启只需补最近窗口）。
-    每条聚合语句各自一个短事务、语句之间释放写锁，避免启动期单一大事务长时间占用写锁，
-    导致 syslog 入库线程 database is locked。"""
-    win = "ts >= datetime('now','localtime','-72 hours')"
+def _backfill_one_hour(hour_dt):
+    """回填单个小时桶：8 条聚合语句放在同一个短事务内，WHERE 只覆盖 [h, h+1)。
+
+    事务持锁时间与"单小时"的数据量成正比，不再是整个 72 小时窗口一次性聚合，
+    因此在 16GB 级库上也不会长时间独占 SQLite 写锁。
+    说明：app_categories 不参与回填——它的 n 是全量累计值，由入库路径增量维护，
+    按时间窗口回填只会把累计值覆盖成窗口内计数。
+    """
+    hour_key = hour_dt.strftime('%Y-%m-%d %H')
+    lo = hour_dt.strftime('%Y-%m-%d %H:00:00')
+    hi = (hour_dt + timedelta(hours=1)).strftime('%Y-%m-%d %H:00:00')
+    rng = "ts >= ? AND ts < ?"
     sqls = [
-        f"""INSERT INTO hourly_total(hour,total)
-            SELECT substr(ts,1,13) hour, COUNT(*) n FROM logs
-            WHERE {win} GROUP BY hour
-            ON CONFLICT(hour) DO UPDATE SET total=excluded.total""",
-        f"""INSERT OR IGNORE INTO hourly_hosts(hour,host_ip)
-            SELECT substr(ts,1,13), host_ip FROM logs
-            WHERE host_ip IS NOT NULL AND {win}""",
-        f"""INSERT INTO hourly_app(hour,app_category,app_name,n)
-            SELECT substr(ts,1,13), COALESCE(app_category,''), app_name, COUNT(*)
-            FROM logs WHERE event_type='app' AND app_name IS NOT NULL AND app_name!=''
-              AND {win}
-            GROUP BY 1,2,3
-            ON CONFLICT(hour,app_category,app_name) DO UPDATE SET n=excluded.n""",
-        f"""INSERT INTO hourly_host_cat(hour,host_ip,app_category,n)
-            SELECT substr(ts,1,13), host_ip, app_category, COUNT(*)
-            FROM logs WHERE event_type='app' AND host_ip IS NOT NULL AND host_ip!=''
-              AND app_category IS NOT NULL AND app_category!=''
-              AND {win}
-            GROUP BY 1,2,3
-            ON CONFLICT(hour,host_ip,app_category) DO UPDATE SET n=excluded.n""",
-        f"""INSERT INTO hourly_domain(hour,domain,n)
-            SELECT substr(ts,1,13), domain, COUNT(*)
-            FROM logs WHERE event_type IN ('web','url') AND domain IS NOT NULL AND domain!=''
-              AND {win}
-            GROUP BY 1,2
-            ON CONFLICT(hour,domain) DO UPDATE SET n=excluded.n""",
-        f"""INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts)
-            SELECT substr(ts,1,13), device_ip, device_name, COUNT(*), MAX(ts)
-            FROM logs WHERE device_ip IS NOT NULL AND device_ip!=''
-              AND {win}
-            GROUP BY 1,2
-            ON CONFLICT(hour,device_ip) DO UPDATE SET n=excluded.n, device_name=excluded.device_name, last_ts=excluded.last_ts""",
-        f"""INSERT INTO app_categories(name,n,first_seen,last_seen)
-            SELECT app_category, COUNT(*), MIN(ts), MAX(ts) FROM logs
-            WHERE app_category IS NOT NULL AND app_category != ''
-              AND {win}
-            GROUP BY app_category
-            ON CONFLICT(name) DO UPDATE SET n=excluded.n, first_seen=excluded.first_seen, last_seen=excluded.last_seen""",
-        f"INSERT INTO min10_total(min10,total) SELECT {_MIN10_SQL}, COUNT(*) FROM logs "
-        f"WHERE {win} GROUP BY 1 ON CONFLICT(min10) DO UPDATE SET total=excluded.total",
-        f"INSERT OR IGNORE INTO min10_hosts(min10,host_ip) SELECT {_MIN10_SQL}, host_ip FROM logs "
-        f"WHERE host_ip IS NOT NULL AND host_ip != '' AND {win} GROUP BY 1,2",
+        ("INSERT INTO hourly_total(hour,total) SELECT ?, COUNT(*) FROM logs "
+         "WHERE " + rng + " GROUP BY 1 "
+         "ON CONFLICT(hour) DO UPDATE SET total=excluded.total",
+         (hour_key, lo, hi)),
+        ("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) SELECT ?, host_ip FROM logs "
+         "WHERE host_ip IS NOT NULL AND host_ip != '' AND " + rng,
+         (hour_key, lo, hi)),
+        ("INSERT INTO hourly_app(hour,app_category,app_name,n) "
+         "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs "
+         "WHERE event_type='app' AND app_name IS NOT NULL AND app_name != '' AND " + rng +
+         " GROUP BY 2,3 "
+         "ON CONFLICT(hour,app_category,app_name) DO UPDATE SET n=excluded.n",
+         (hour_key, lo, hi)),
+        ("INSERT INTO hourly_host_cat(hour,host_ip,app_category,n) "
+         "SELECT ?, host_ip, app_category, COUNT(*) FROM logs "
+         "WHERE event_type='app' AND host_ip IS NOT NULL AND host_ip != '' "
+         "AND app_category IS NOT NULL AND app_category != '' AND " + rng +
+         " GROUP BY 2,3 "
+         "ON CONFLICT(hour,host_ip,app_category) DO UPDATE SET n=excluded.n",
+         (hour_key, lo, hi)),
+        ("INSERT INTO hourly_domain(hour,domain,n) SELECT ?, domain, COUNT(*) FROM logs "
+         "WHERE event_type IN ('web','url') AND domain IS NOT NULL AND domain != '' AND " + rng +
+         " GROUP BY 2 "
+         "ON CONFLICT(hour,domain) DO UPDATE SET n=excluded.n",
+         (hour_key, lo, hi)),
+        ("INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts) "
+         "SELECT ?, device_ip, device_name, COUNT(*), MAX(ts) FROM logs "
+         "WHERE device_ip IS NOT NULL AND device_ip != '' AND " + rng +
+         " GROUP BY 2 "
+         "ON CONFLICT(hour,device_ip) DO UPDATE SET n=excluded.n, "
+         "device_name=excluded.device_name, last_ts=excluded.last_ts",
+         (hour_key, lo, hi)),
+        ("INSERT INTO min10_total(min10,total) SELECT " + _MIN10_SQL + ", COUNT(*) FROM logs "
+         "WHERE " + rng + " GROUP BY 1 "
+         "ON CONFLICT(min10) DO UPDATE SET total=excluded.total",
+         (lo, hi)),
+        ("INSERT OR IGNORE INTO min10_hosts(min10,host_ip) SELECT " + _MIN10_SQL + ", host_ip "
+         "FROM logs WHERE host_ip IS NOT NULL AND host_ip != '' AND " + rng + " GROUP BY 1,2",
+         (lo, hi)),
     ]
+    # 每条聚合语句一个独立事务：单次持锁只覆盖"1 小时 × 1 条语句"；
+    # 语句之间释放写锁并短暂休眠，让 syslogd 的实时入库能插队写入。
+    for sql, args in sqls:
+        with _WRITE_LOCK:
+            c = _conn()
+            try:
+                c.execute(sql, args)
+                c.commit()
+            finally:
+                c.close()
+        time.sleep(0.15)
+
+
+def _hour_already_backfilled(hour_key):
+    """该小时是否已有聚合结果：已有则跳过回填。
+
+    hourly/min10 汇总表由入库路径增量维护，重启后绝大多数小时已经完整，
+    逐小时检查可以避免启动时为无意义的重算长时间占用写锁。
+    只读检查失败时按"未回填"处理（宁可多算一次，也不能漏）。
+    """
     try:
-        for sql in sqls:
-            with _WRITE_LOCK:
-                c = _conn()
+        c = _ro_conn()
+        if not c.execute("SELECT 1 FROM hourly_total WHERE hour=?", (hour_key,)).fetchone():
+            return False
+        if not c.execute("SELECT 1 FROM min10_total WHERE min10 >= ? AND min10 <= ? LIMIT 1",
+                         (hour_key + ':00', hour_key + ':50')).fetchone():
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def backfill_hourly(hours=72, sleep_between=1.0, should_pause=None, pause_max=60, recent=2):
+    """服务启动时后台执行一次：补 hourly/min10 汇总表里缺失的小时（幂等）。
+
+    起点由 settings 的 agg_backfilled_upto 水位决定：只补水位之后的小时，
+    跑完把水位推到当前小时。首次运行没有水位时只补最近 recent 小时
+    （聚合表由入库路径增量维护，本来就不缺历史，无需从 72 小时前重扫）。
+
+    按小时分片：每小时一个独立短事务，事务之间释放写锁并休眠；
+    已有聚合结果的小时直接跳过。
+    should_pause：可选回调，返回 True 表示实时入库正忙，回填会等它消化完再继续。
+    """
+    now_hour = datetime.now().replace(minute=0, second=0, microsecond=0)
+    floor = now_hour - timedelta(hours=hours)
+    mark = ''
+    try:
+        mark = str(get_setting('agg_backfilled_upto', '') or '').strip()
+    except Exception:
+        mark = ''
+    if mark:
+        try:
+            start = datetime.strptime(mark, '%Y-%m-%d %H')
+        except Exception:
+            start = now_hour - timedelta(hours=recent)
+    else:
+        start = now_hour - timedelta(hours=recent)
+    if start < floor:
+        start = floor
+
+    h = start
+    done = 0
+    skipped = 0
+    while h <= now_hour:
+        hour_key = h.strftime('%Y-%m-%d %H')
+        if _hour_already_backfilled(hour_key):
+            skipped += 1
+            h += timedelta(hours=1)
+            continue
+        # 实时入库优先：忙时先等它把队列消化掉
+        if should_pause is not None:
+            waited = 0.0
+            while waited < pause_max:
                 try:
-                    c.execute(sql)
-                    c.commit()
-                finally:
-                    c.close()
+                    if not should_pause():
+                        break
+                except Exception:
+                    break
+                time.sleep(0.5)
+                waited += 0.5
+        try:
+            _backfill_one_hour(h)
+            done += 1
+        except Exception as e:
+            print('[hourly-backfill] %s FAIL（已回填 %d 小时）: %s' % (hour_key, done, e))
+            return
+        time.sleep(sleep_between)
+        h += timedelta(hours=1)
+    try:
+        set_setting('agg_backfilled_upto', now_hour.strftime('%Y-%m-%d %H'))
     except Exception as e:
-        print('[hourly-backfill] FAIL', e)
+        print('[hourly-backfill] 写水位失败:', e)
+    print('[hourly-backfill] 完成：起点 %s，回填 %d 小时，跳过 %d 小时'
+          % (start.strftime('%Y-%m-%d %H'), done, skipped))
 
 
 def _cond(w, extra):
@@ -1049,6 +1328,8 @@ def delete_range(start, end):
         # 同步 hourly 汇总表：删除受影响小时并重算（保证与 logs 一致）
         c = _conn()
         try:
+            # 设备管理日志表同步删除该区间
+            c.execute("DELETE FROM sys_logs WHERE ts >= ? AND ts <= ?", (start, end))
             s_h, e_h = start[:13], end[:13]
             cur_h = s_h
             while cur_h <= e_h:
@@ -1097,6 +1378,8 @@ def prune(days, max_rows=200000):
     with _WRITE_LOCK:
         c = _conn()
         try:
+            # 设备管理日志表同步清理（量小，一次删完）
+            c.execute("DELETE FROM sys_logs WHERE ts < ?", (cutoff,))
             cutoff_hour = cutoff[:13]
             c.execute("DELETE FROM hourly_total WHERE hour < ?", (cutoff_hour,))
             c.execute("DELETE FROM hourly_hosts WHERE hour < ?", (cutoff_hour,))

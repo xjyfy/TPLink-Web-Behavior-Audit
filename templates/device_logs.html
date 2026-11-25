@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}设备管理日志 - 网络日志分析{% endblock %}
+{% block body %}
+<h2>设备管理日志</h2>
+<p style="color:#666;font-size:13px;margin:-6px 0 10px">
+  仅显示设备自身发出的系统类消息（DHCP 地址分配、认证模板下载、Web 登录、设备重启等），不包含行为审计与上网行为日志。
+</p>
+<div class="panel filterbar">
+  <label>开始 <input type="datetime-local" id="dStart"></label>
+  <label>结束 <input type="datetime-local" id="dEnd"></label>
+  <label>模块
+    <select id="dModule">
+      <option value="">全部</option>
+    </select>
+  </label>
+  <label>事件
+    <select id="dType">
+      <option value="">全部</option>
+      <option value="dhcp">DHCP 分配</option>
+      <option value="other">其他系统消息</option>
+    </select>
+  </label>
+  <label>关键字 <input id="dKw" placeholder="MAC / IP / 日志内容"></label>
+  <button id="sysSearchBtn">查询</button>
+</div>
+
+<div class="panel">
+  <div class="row-between">
+    <span id="sysTotalLbl"></span>
+    <span class="pager">
+      <button id="dFirstBtn">首页</button>
+      <button id="dPrevBtn">上一页</button>
+      <span id="sysPageInfo">第 1 / 1 页</span>
+      <button id="dNextBtn">下一页</button>
+      <button id="dLastBtn">末页</button>
+      <input id="dJumpPage" type="number" min="1" placeholder="页码" style="width:60px;padding:3px;border:1px solid #ccc;border-radius:4px">
+      <button id="dJumpBtn">跳转</button>
+    </span>
+  </div>
+  <div class="tbl-wrap">
+  <table class="tbl">
+    <thead><tr>
+      <th>时间</th>
+      <th>设备</th>
+      <th>模块</th>
+      <th>级别</th>
+      <th>事件</th>
+      <th>原始内容</th>
+    </tr></thead>
+    <tbody id="sysLogBody"></tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

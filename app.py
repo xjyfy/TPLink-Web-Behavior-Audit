@@ -145,6 +145,12 @@ def logs_page():
     return render_template('logs.html')
 
 
+@app.route('/device-logs')
+@login_required
+def device_logs_page():
+    return render_template('device_logs.html')
+
+
 @app.route('/export')
 @login_required
 def export_page():
@@ -655,6 +661,28 @@ def api_logs():
     return jsonify({'total': total, 'page': page, 'size': size, 'rows': rows})
 
 
+# ---------- 设备管理日志 API ----------
+@app.route('/api/system_logs')
+@login_required
+def api_system_logs():
+    start = request.args.get('start') or None
+    end = request.args.get('end') or None
+    keyword = request.args.get('keyword') or None
+    module = request.args.get('module') or None
+    event_type = request.args.get('event_type') or None
+    page = int(request.args.get('page', 1))
+    size = int(request.args.get('size', 50))
+    total, rows = db.query_system_logs(start, end, keyword, module, event_type, page, size)
+    return jsonify({'total': total, 'page': page, 'size': size, 'rows': rows})
+
+
+@app.route('/api/system_logs/modules')
+@login_required
+@ttl_cache(300)
+def api_system_log_modules():
+    return jsonify({'rows': db.system_log_modules()})
+
+
 # ---------- 终端管理 API ----------
 @app.route('/api/hosts')
 @login_required
@@ -979,10 +1007,9 @@ def api_import_csv():
         content = r.get('日志内容', '')
         fields = parser.normalize_message(module, content)
         ts = r.get('时间') or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        # DHCP 只更新终端映射，不进日志
+        # DHCP 日志入库（供设备管理日志页查看），同时维护终端 MAC->IP 映射
         if fields.get('event_type') == 'dhcp':
             host_updates.append((fields.get('mac'), fields.get('assigned_ip'), ts))
-            continue
         rows.append({
             'ts': ts,
             'device_name': r.get('设备名称') or 'TL-ER3228ET',
@@ -1022,7 +1049,17 @@ def _prune_loop():
 
 if __name__ == '__main__':
     db.init_db()
-    threading.Thread(target=db.backfill_hourly, daemon=True).start()  # 后台回填 hourly 汇总表
+    # 一次性迁移：把 logs 里"非行为审计/非上网行为"的历史记录搬到 sys_logs 并删除，
+    # 完成后写 settings 标记，后续启动直接跳过。放在收包线程启动之前执行，
+    # 避免迁移的大事务与实时入库抢写锁。
+    try:
+        n = db.migrate_sys_logs_if_needed()
+        if n:
+            print(f"[migrate] 已把 {n} 条设备系统日志迁入 sys_logs")
+    except Exception as e:
+        print('[migrate] 迁移失败（服务继续启动，下次启动会重试）:', e)
+    threading.Thread(target=db.backfill_hourly, kwargs={'should_pause': syslogd.is_busy},
+                     daemon=True).start()  # 后台回填 hourly 汇总表（入库忙时自动让路）
     syslogd.start_async()
     domain_resolver.start()
     threading.Thread(target=_prune_loop, daemon=True).start()
