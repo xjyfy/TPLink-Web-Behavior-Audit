@@ -872,52 +872,74 @@ def online_trend(hours=24):
     return out
 
 
-def _recalc_hour(c, hour):
-    """从事务连接 c 从 logs 重算某小时的 total / 去重 host / app / domain / device（清理/回填后保持一致）。"""
+def _recalc_hour_stmts(hour):
+    """返回"重算某小时"的全部语句，每条都可单独执行。
+
+    拆成语句列表是为了让调用方"一条语句一个短事务"地跑：单条语句最长也就秒级，
+    不会像原来那样把整组 8 条语句圈在一个事务里长时间独占写锁。
+    `INDEXED BY idx_ts` 是必须的：本库没有 sqlite_stat1，优化器会把 event_type='app'
+    当成首选等值条件而选 idx_event，进而扫全表（1400 万行），单条语句耗时可达数分钟。
+    """
     lo = hour + ':00:00'
     hi = hour + ':59:59'
-    c.execute("DELETE FROM hourly_total WHERE hour=?", (hour,))
-    r = c.execute("SELECT COUNT(*) n FROM logs WHERE ts>=? AND ts<=?", (lo, hi)).fetchone()
-    if r and r['n']:
-        c.execute("INSERT INTO hourly_total(hour,total) VALUES(?,?)", (hour, r['n']))
-    c.execute("DELETE FROM hourly_hosts WHERE hour=?", (hour,))
-    c.execute("""INSERT OR IGNORE INTO hourly_hosts(hour,host_ip)
-        SELECT substr(ts,1,13), host_ip FROM logs WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL""", (lo, hi))
-    c.execute("DELETE FROM hourly_app WHERE hour=?", (hour,))
-    c.execute("""INSERT INTO hourly_app(hour,app_category,app_name,n)
-        SELECT substr(ts,1,13), COALESCE(app_category,''), app_name, COUNT(*)
-        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type='app' AND app_name IS NOT NULL AND app_name!=''
-        GROUP BY 1,2,3""", (lo, hi))
-    c.execute("DELETE FROM hourly_host_cat WHERE hour=?", (hour,))
-    c.execute("""INSERT INTO hourly_host_cat(hour,host_ip,app_category,n)
-        SELECT substr(ts,1,13), host_ip, app_category, COUNT(*)
-        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type='app' AND host_ip IS NOT NULL AND host_ip!=''
-          AND app_category IS NOT NULL AND app_category!=''
-        GROUP BY 1,2,3""", (lo, hi))
-    c.execute("DELETE FROM hourly_domain WHERE hour=?", (hour,))
-    c.execute("""INSERT INTO hourly_domain(hour,domain,n)
-        SELECT substr(ts,1,13), domain, COUNT(*)
-        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type IN ('web','url') AND domain IS NOT NULL AND domain!=''
-        GROUP BY 1,2""", (lo, hi))
-    c.execute("DELETE FROM hourly_device WHERE hour=?", (hour,))
-    c.execute("""INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts)
-        SELECT substr(ts,1,13), device_ip, device_name, COUNT(*), MAX(ts)
-        FROM logs WHERE ts>=? AND ts<=? AND device_ip IS NOT NULL AND device_ip!=''
-        GROUP BY 1,2""", (lo, hi))
+    return [
+        ("DELETE FROM hourly_total WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_total(hour,total) "
+         "SELECT ?, n FROM (SELECT COUNT(*) AS n FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=?) WHERE n>0", (hour, lo, hi)),
+        ("DELETE FROM hourly_hosts WHERE hour=?", (hour,)),
+        ("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) "
+         "SELECT ?, host_ip FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL GROUP BY host_ip", (hour, lo, hi)),
+        ("DELETE FROM hourly_app WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_app(hour,app_category,app_name,n) "
+         "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND event_type='app' AND app_name IS NOT NULL AND app_name!='' "
+         "GROUP BY 2,3", (hour, lo, hi)),
+        ("DELETE FROM hourly_host_cat WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_host_cat(hour,host_ip,app_category,n) "
+         "SELECT ?, host_ip, app_category, COUNT(*) FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND event_type='app' AND host_ip IS NOT NULL AND host_ip!='' "
+         "AND app_category IS NOT NULL AND app_category!='' GROUP BY 2,3", (hour, lo, hi)),
+        ("DELETE FROM hourly_domain WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_domain(hour,domain,n) "
+         "SELECT ?, domain, COUNT(*) FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND event_type IN ('web','url') AND domain IS NOT NULL AND domain!='' "
+         "GROUP BY 2", (hour, lo, hi)),
+        ("DELETE FROM hourly_device WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts) "
+         "SELECT ?, device_ip, device_name, COUNT(*), MAX(ts) FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND device_ip IS NOT NULL AND device_ip!='' GROUP BY 2", (hour, lo, hi)),
+    ]
+
+
+def _recalc_hour(c, hour):
+    """从事务连接 c 从 logs 重算某小时的 total / 去重 host / app / domain / device（清理/回填后保持一致）。"""
+    for sql, args in _recalc_hour_stmts(hour):
+        c.execute(sql, args)
+
+
+def _recalc_min10_stmts(min10):
+    """返回"重算某 10 分钟桶"的全部语句，每条可单独执行。"""
+    lo = min10 + ':00'
+    hi = min10 + ':59'
+    return [
+        ("DELETE FROM min10_total WHERE min10=?", (min10,)),
+        ("INSERT INTO min10_total(min10,total) "
+         "SELECT ?, n FROM (SELECT COUNT(*) AS n FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=?) WHERE n>0", (min10, lo, hi)),
+        ("DELETE FROM min10_hosts WHERE min10=?", (min10,)),
+        ("INSERT OR IGNORE INTO min10_hosts(min10,host_ip) "
+         "SELECT ?, host_ip FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL AND host_ip!='' GROUP BY host_ip",
+         (min10, lo, hi)),
+    ]
 
 
 def _recalc_min10(c, min10):
     """从事务连接 c 从 logs 重算某 10 分钟桶的 total / 去重 host（清理后保持一致）。"""
-    lo = min10 + ':00'
-    hi = min10 + ':59'
-    c.execute("DELETE FROM min10_total WHERE min10=?", (min10,))
-    r = c.execute("SELECT COUNT(*) n FROM logs WHERE ts>=? AND ts<=?", (lo, hi)).fetchone()
-    if r and r['n']:
-        c.execute("INSERT INTO min10_total(min10,total) VALUES(?,?)", (min10, r['n']))
-    c.execute("DELETE FROM min10_hosts WHERE min10=?", (min10,))
-    c.execute("""INSERT OR IGNORE INTO min10_hosts(min10,host_ip)
-        SELECT ?, host_ip FROM logs WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL AND host_ip!=''
-        GROUP BY host_ip""", (min10, lo, hi))
+    for sql, args in _recalc_min10_stmts(min10):
+        c.execute(sql, args)
 
 
 def _backfill_one_hour(hour_dt):
@@ -1348,6 +1370,21 @@ def delete_range(start, end):
     return total
 
 
+def _run_short_stmt(sql, args):
+    """单条语句一个独立事务：执行完立即释放进程内写锁并短暂让出，供入库线程插队。
+
+    清理/重算里凡是可能"一条语句要跑几秒"的地方都走这里，绝不把多条语句圈进同一个事务。
+    """
+    with _WRITE_LOCK:
+        c = _conn()
+        try:
+            c.execute(sql, args)
+            c.commit()
+        finally:
+            c.close()
+    time.sleep(0.05)
+
+
 def prune(days, max_rows=200000):
     """删除早于 days 天的日志及对应汇总桶。
 
@@ -1374,26 +1411,26 @@ def prune(days, max_rows=200000):
         if n < _PRUNE_BATCH or total >= max_rows:
             break
         time.sleep(0.05)
-    # 同步 hourly 汇总表：删除 cutoff 整点之前的所有小时，cutoff 所在小时重算（可能部分删除）
-    with _WRITE_LOCK:
-        c = _conn()
-        try:
-            # 设备管理日志表同步清理（量小，一次删完）
-            c.execute("DELETE FROM sys_logs WHERE ts < ?", (cutoff,))
-            cutoff_hour = cutoff[:13]
-            c.execute("DELETE FROM hourly_total WHERE hour < ?", (cutoff_hour,))
-            c.execute("DELETE FROM hourly_hosts WHERE hour < ?", (cutoff_hour,))
-            c.execute("DELETE FROM hourly_host_cat WHERE hour < ?", (cutoff_hour,))
-            _recalc_hour(c, cutoff_hour)
-            # 同步 min10 汇总表：删除 cutoff 之前的 10 分钟桶，cutoff 所在桶重算
-            cutoff_m10 = _min10_key(cutoff)
-            c.execute("DELETE FROM min10_total WHERE min10 < ?", (cutoff_m10,))
-            c.execute("DELETE FROM min10_hosts WHERE min10 < ?", (cutoff_m10,))
-            if cutoff_m10:
-                _recalc_min10(c, cutoff_m10)
-            c.commit()
-        finally:
-            c.close()
+    # 同步汇总表：过期桶删除逐条短事务；重算只在"确实删掉过 logs 行"时才做，
+    # 且每条重算语句单独一个事务——历史上正是"整组语句一个事务"把写锁独占几分钟，
+    # 让入库线程排队、UDP 队列溢出丢包、前端趋势图归零。
+    cutoff_hour = cutoff[:13]
+    cutoff_m10 = _min10_key(cutoff)
+    for sql, args in [
+        ("DELETE FROM sys_logs WHERE ts < ?", (cutoff,)),
+        ("DELETE FROM hourly_total WHERE hour < ?", (cutoff_hour,)),
+        ("DELETE FROM hourly_hosts WHERE hour < ?", (cutoff_hour,)),
+        ("DELETE FROM hourly_host_cat WHERE hour < ?", (cutoff_hour,)),
+        ("DELETE FROM min10_total WHERE min10 < ?", (cutoff_m10,)),
+        ("DELETE FROM min10_hosts WHERE min10 < ?", (cutoff_m10,)),
+    ]:
+        _run_short_stmt(sql, args)
+    if total:
+        for sql, args in _recalc_hour_stmts(cutoff_hour):
+            _run_short_stmt(sql, args)
+        if cutoff_m10:
+            for sql, args in _recalc_min10_stmts(cutoff_m10):
+                _run_short_stmt(sql, args)
     if total >= max_rows:
         print('[prune] 本轮删除 %d 行（达单轮上限），剩余留待下一轮' % total)
     return total

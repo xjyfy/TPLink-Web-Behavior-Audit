@@ -6,6 +6,7 @@
 import os
 import queue
 import socket
+import sys
 import threading
 import time
 from datetime import datetime
@@ -60,6 +61,29 @@ def _drop_log(n_total, qsize):
         pass
 
 
+def _dump_stall_stacks(tag):
+    """卡死时把全部线程的 Python 栈写进 stall.log，用于区分两种成因：
+
+    - 栈停在 db.py:`insert_many` 的 `with _WRITE_LOCK` 行 → 在等别的线程让锁；
+    - 栈停在 `executemany` / `commit` → 卡在 SQLite 写、checkpoint 或 fsync。
+
+    这样下次复现不必再手工挂 py-spy（它要管理员权限，且卡死窗口很短）。
+    """
+    try:
+        import traceback
+        names = {t.ident: t.getName() for t in threading.enumerate()}
+        frames = sys._current_frames()
+        lines = ['---- %s 线程栈（%d 个线程） ----' % (tag, len(frames))]
+        for tid, frame in frames.items():
+            lines.append('# thread %s (%s)' % (tid, names.get(tid, '?')))
+            lines.extend(''.join(traceback.format_stack(frame)).rstrip().split('\n'))
+        lines.append('---- 线程栈结束 ----')
+        with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+    except Exception:
+        pass
+
+
 def _write_guard():
     """daemon 线程：单次写库超过阈值即判定卡死，留痕后退出进程，由 watchdog 拉起。"""
     while True:
@@ -73,10 +97,17 @@ def _write_guard():
             except Exception:
                 pass
             try:
+                wal = os.path.join(config.DATA_DIR, 'syslog.db-wal')
+                qsize = _RX_QUEUE.qsize()
+                extra = 'queue=%d wal=%s' % (qsize, (os.path.getsize(wal) if os.path.exists(wal) else 'NA'))
+            except Exception:
+                extra = ''
+            try:
                 with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
-                    f.write('%s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
+                    f.write('%s %s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg, extra))
             except Exception:
                 pass
+            _dump_stall_stacks(msg)
             os._exit(3)
 
 
