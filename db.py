@@ -886,18 +886,18 @@ def _recalc_hour(c, hour):
     c.execute("DELETE FROM hourly_app WHERE hour=?", (hour,))
     c.execute("""INSERT INTO hourly_app(hour,app_category,app_name,n)
         SELECT substr(ts,1,13), COALESCE(app_category,''), app_name, COUNT(*)
-        FROM logs WHERE ts>=? AND ts<=? AND event_type='app' AND app_name IS NOT NULL AND app_name!=''
+        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type='app' AND app_name IS NOT NULL AND app_name!=''
         GROUP BY 1,2,3""", (lo, hi))
     c.execute("DELETE FROM hourly_host_cat WHERE hour=?", (hour,))
     c.execute("""INSERT INTO hourly_host_cat(hour,host_ip,app_category,n)
         SELECT substr(ts,1,13), host_ip, app_category, COUNT(*)
-        FROM logs WHERE ts>=? AND ts<=? AND event_type='app' AND host_ip IS NOT NULL AND host_ip!=''
+        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type='app' AND host_ip IS NOT NULL AND host_ip!=''
           AND app_category IS NOT NULL AND app_category!=''
         GROUP BY 1,2,3""", (lo, hi))
     c.execute("DELETE FROM hourly_domain WHERE hour=?", (hour,))
     c.execute("""INSERT INTO hourly_domain(hour,domain,n)
         SELECT substr(ts,1,13), domain, COUNT(*)
-        FROM logs WHERE ts>=? AND ts<=? AND event_type IN ('web','url') AND domain IS NOT NULL AND domain!=''
+        FROM logs INDEXED BY idx_ts WHERE ts>=? AND ts<=? AND event_type IN ('web','url') AND domain IS NOT NULL AND domain!=''
         GROUP BY 1,2""", (lo, hi))
     c.execute("DELETE FROM hourly_device WHERE hour=?", (hour,))
     c.execute("""INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts)
@@ -941,19 +941,19 @@ def _backfill_one_hour(hour_dt):
          "WHERE host_ip IS NOT NULL AND host_ip != '' AND " + rng,
          (hour_key, lo, hi)),
         ("INSERT INTO hourly_app(hour,app_category,app_name,n) "
-         "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs "
+         "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs INDEXED BY idx_ts "
          "WHERE event_type='app' AND app_name IS NOT NULL AND app_name != '' AND " + rng +
          " GROUP BY 2,3 "
          "ON CONFLICT(hour,app_category,app_name) DO UPDATE SET n=excluded.n",
          (hour_key, lo, hi)),
         ("INSERT INTO hourly_host_cat(hour,host_ip,app_category,n) "
-         "SELECT ?, host_ip, app_category, COUNT(*) FROM logs "
+         "SELECT ?, host_ip, app_category, COUNT(*) FROM logs INDEXED BY idx_ts "
          "WHERE event_type='app' AND host_ip IS NOT NULL AND host_ip != '' "
          "AND app_category IS NOT NULL AND app_category != '' AND " + rng +
          " GROUP BY 2,3 "
          "ON CONFLICT(hour,host_ip,app_category) DO UPDATE SET n=excluded.n",
          (hour_key, lo, hi)),
-        ("INSERT INTO hourly_domain(hour,domain,n) SELECT ?, domain, COUNT(*) FROM logs "
+        ("INSERT INTO hourly_domain(hour,domain,n) SELECT ?, domain, COUNT(*) FROM logs INDEXED BY idx_ts "
          "WHERE event_type IN ('web','url') AND domain IS NOT NULL AND domain != '' AND " + rng +
          " GROUP BY 2 "
          "ON CONFLICT(hour,domain) DO UPDATE SET n=excluded.n",

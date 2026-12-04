@@ -24,11 +24,17 @@ def start_app():
     log = open(LOG, "a", encoding="utf-8")
     log.write(f"\n===== [{stamp()}] 启动 app.py (pid 待定) =====\n")
     log.flush()
+    # 强制子进程用 UTF-8 输出：看门狗本身按 UTF-8 写日志，
+    # 若 app 输出走系统默认 GBK，同一文件就会变成两种编码混排，事后无法统一解读。
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     p = subprocess.Popen(
         [EXE, APP],
         stdout=log,
         stderr=subprocess.STDOUT,
         cwd=BASE_DIR,
+        env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return p, log

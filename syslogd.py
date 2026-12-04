@@ -30,8 +30,54 @@ _excluded_ips = set()
 # 接收线程只收包入内存队列；worker 线程解析并攒批批量入库，
 # 避免单线程 recvfrom→逐条写库 串行导致内核 UDP 接收缓冲溢出丢包。
 _RX_QUEUE = queue.Queue(maxsize=50000)
-_RX_BATCH = 150          # 攒到该条数批量入库一次
+_RX_BATCH = 500          # 攒到该条数批量入库一次（原 150：事务次数多、写放大明显）
 _RX_STATS = {'dropped': 0, 'processed': 0, 'batches': 0}
+
+# 写库进度：worker 进入 insert_many 前置位、结束后清零。
+# 单次写库卡住（SQLite 写调用内部挂死，busy_timeout 管不到）时由 _write_guard 兜底。
+_WRITE_STATE = {'start': 0.0, 'rows': 0}
+_WRITE_STALL_SECONDS = 90
+
+# 丢包留痕：按天分文件，每次丢弃都写一行，不再只打 1/500。
+_drop_fh = {'day': None, 'fh': None}
+
+
+def _drop_log(n_total, qsize):
+    try:
+        day = datetime.now().strftime('%Y%m%d')
+        if _drop_fh['day'] != day:
+            if _drop_fh['fh']:
+                try:
+                    _drop_fh['fh'].close()
+                except Exception:
+                    pass
+            _drop_fh['fh'] = open(os.path.join(config.DATA_DIR, 'drop_%s.log' % day),
+                                  'a', encoding='utf-8', buffering=1)
+            _drop_fh['day'] = day
+        _drop_fh['fh'].write('%s dropped_total=%d queue=%d\n'
+                             % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), n_total, qsize))
+    except Exception:
+        pass
+
+
+def _write_guard():
+    """daemon 线程：单次写库超过阈值即判定卡死，留痕后退出进程，由 watchdog 拉起。"""
+    while True:
+        time.sleep(5)
+        st = _WRITE_STATE['start']
+        if st and (time.time() - st) > _WRITE_STALL_SECONDS:
+            msg = ('[syslog] 写库卡死 %.0f 秒（本批 %d 条），主动退出等待 watchdog 重启'
+                   % (time.time() - st, _WRITE_STATE['rows']))
+            try:
+                print(msg, flush=True)
+            except Exception:
+                pass
+            try:
+                with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
+                    f.write('%s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
+            except Exception:
+                pass
+            os._exit(3)
 
 
 def refresh_disabled_devices():
@@ -264,6 +310,8 @@ def _worker():
         if item is not None and len(pending) < _RX_BATCH and not _RX_QUEUE.empty():
             continue
         try:
+            _WRITE_STATE['start'] = time.time()
+            _WRITE_STATE['rows'] = len(pending)
             db.insert_many(pending)
             _RX_STATS['processed'] += len(pending)
             _RX_STATS['batches'] += 1
@@ -271,6 +319,8 @@ def _worker():
         except Exception as e:
             print("[syslog] worker 写库失败，%d 条保留待重试:" % len(pending), e)
             time.sleep(0.5)
+        finally:
+            _WRITE_STATE['start'] = 0.0
 
 
 def run():
@@ -294,8 +344,7 @@ def run():
                 _RX_QUEUE.put_nowait(item)
             except queue.Full:
                 _RX_STATS['dropped'] += 1
-                if _RX_STATS['dropped'] % 500 == 1:
-                    print(f"[syslog] 警告：接收队列已满，累计丢弃 {_RX_STATS['dropped']} 包（worker 跟不上写库/解析）")
+                _drop_log(_RX_STATS['dropped'], _RX_QUEUE.qsize())
         except Exception as e:
             print("[syslog] 处理异常:", e)
 
@@ -306,6 +355,7 @@ def start_async():
     threading.Thread(target=_disabled_watch, daemon=True).start()
     threading.Thread(target=_excluded_watch, daemon=True).start()
     threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_write_guard, daemon=True).start()
     refresh_disabled_devices()
     refresh_excluded_ips()
     t = threading.Thread(target=run, daemon=True)
