@@ -17,6 +17,46 @@ _WRITE_LOCK = threading.Lock()
 # 日志清理分批大小：每批单独事务、批间释放写锁，避免长时间持锁阻塞入库
 _PRUNE_BATCH = 20000
 
+# ---- 慢写埋点：入库按 executemany / commit 分段计时，超阈值写 data/perf_YYYYMMDD.log ----
+# 用途：区分"卡在 SQL 执行"还是"卡在 commit（checkpoint/fsync）"，不必再挂 py-spy。
+_PERF_SLOW_SECONDS = 5.0
+_perf_fh = {'day': None, 'fh': None}
+
+
+def _perf_log(text):
+    try:
+        day = datetime.now().strftime('%Y%m%d')
+        if _perf_fh['day'] != day:
+            if _perf_fh['fh']:
+                try:
+                    _perf_fh['fh'].close()
+                except Exception:
+                    pass
+            _perf_fh['fh'] = open(os.path.join(config.DATA_DIR, 'perf_%s.log' % day),
+                                  'a', encoding='utf-8', buffering=1)
+            _perf_fh['day'] = day
+        _perf_fh['fh'].write('%s %s\n'
+                             % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), text))
+    except Exception:
+        pass
+
+
+def _wal_size():
+    try:
+        p = config.DB_PATH + '-wal'
+        return os.path.getsize(p) if os.path.exists(p) else 0
+    except Exception:
+        return -1
+
+
+# ---- 后台 checkpoint：把 WAL 回写从入库 commit 路径挪走 ----
+# 写入连接 wal_autocheckpoint=0 后，commit 不再顺带做 checkpoint；改由独立线程
+# 每 10 秒做一次 PASSIVE checkpoint（不阻塞写、不等待读者）。慢也只慢在后台线程，
+# 不会再把入库线程卡住 90 秒。
+_CKPT_INTERVAL = 10.0
+_CKPT_SLOW_SECONDS = 5.0
+_ckpt = {'thread': None}
+
 # 入库分流口径：这两类留在 logs（行为审计 / 上网行为），其余全部进 sys_logs（设备管理日志）
 _SYS_EXCLUDE_MODULES = ('behavior_ctl', 'web_usage')
 
@@ -234,9 +274,52 @@ def _conn():
     c.execute("PRAGMA busy_timeout=30000")
     # WAL 下 NORMAL 安全且省掉每次 commit 的 fsync，显著缩短写事务持锁时间
     c.execute("PRAGMA synchronous=NORMAL")
-    # 连接级参数：提高自动 checkpoint 阈值（默认 1000 页），减少跨进程 checkpoint 争锁频率
-    c.execute("PRAGMA wal_autocheckpoint=4000")
+    # 连接级参数：关闭自动 checkpoint（默认 1000 页 / 旧版 4000 页）。
+    # 22GB 库上一次内联 checkpoint 可能耗时几十秒，直接把入库线程卡在 commit 里；
+    # 改为由 start_checkpoint_thread() 的后台线程每 10 秒做 PASSIVE checkpoint。
+    c.execute("PRAGMA wal_autocheckpoint=0")
     return c
+
+
+def _checkpoint_loop():
+    """后台 checkpoint：每 10 秒一次 PASSIVE checkpoint，让 WAL 保持在几 MB 量级。
+
+    - 不拿 _WRITE_LOCK：PASSIVE checkpoint 不阻塞写，入库线程继续往 WAL 追加；
+    - 单独一条 autocommit 连接，避免残留读事务把 WAL 钉住；
+    - 耗时超阈值或 busy 时写 perf 日志，便于判断"checkpoint 是否真在干活"。
+    """
+    c = None
+    while True:
+        try:
+            time.sleep(_CKPT_INTERVAL)
+            if c is None:
+                c = sqlite3.connect(config.DB_PATH, timeout=5, isolation_level=None)
+                c.execute("PRAGMA busy_timeout=5000")
+            t0 = time.time()
+            busy, total, ckpt = c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            dur = time.time() - t0
+            if dur > _CKPT_SLOW_SECONDS or busy:
+                _perf_log('checkpoint busy=%s frames=%s done=%s %.2fs wal=%.1fMB'
+                          % (busy, total, ckpt, dur, _wal_size() / 1048576.0))
+        except Exception as e:
+            _perf_log('checkpoint ERROR %s' % e)
+            try:
+                if c is not None:
+                    c.close()
+            except Exception:
+                pass
+            c = None
+
+
+def start_checkpoint_thread():
+    """启动后台 checkpoint 线程（幂等，重复调用只起一个）。"""
+    t = _ckpt.get('thread')
+    if t is not None and t.is_alive():
+        return t
+    t = threading.Thread(target=_checkpoint_loop, name='_wal_ckpt', daemon=True)
+    t.start()
+    _ckpt['thread'] = t
+    return t
 
 
 _local = threading.local()
@@ -299,6 +382,8 @@ def init_db():
                       (config.DEFAULT_ADMIN_USER, hash_pw(config.DEFAULT_ADMIN_PASS)))
     c.commit()
     c.close()
+    # 后台 checkpoint：把 WAL 回写与入库 commit 解耦（详见 _checkpoint_loop）
+    start_checkpoint_thread()
 
 
 def hash_pw(pw, salt=None):
@@ -450,12 +535,18 @@ def insert_log(rec, retries=4):
             c = _conn()
             try:
                 c.execute("PRAGMA busy_timeout=3000")  # 短等待，快速失败后由上层重试
+                t0 = time.time()
                 if _is_sys_rec(rec):
                     c.execute(_SYS_INSERT, _sys_rec(rec))
                 else:
                     c.execute(_LOG_INSERT, rec)
                     _agg_insert(c, rec)
+                t1 = time.time()
                 c.commit()
+                t2 = time.time()
+                if (t2 - t0) > _PERF_SLOW_SECONDS:
+                    _perf_log('insert_log exec=%.2fs commit=%.2fs total=%.2fs wal=%.1fMB'
+                              % (t1 - t0, t2 - t1, t2 - t0, _wal_size() / 1048576.0))
                 return
             except sqlite3.OperationalError as e:
                 try:
@@ -532,12 +623,19 @@ def insert_many(rows, retries=4):
             c = _conn()
             try:
                 c.execute("PRAGMA busy_timeout=3000")  # 短等待，快速失败后由上层重试
+                t0 = time.time()
                 if log_rows:
                     c.executemany(_LOG_INSERT, log_rows)
                     _agg_insert_many(c, log_rows)
                 if sys_rows:
                     c.executemany(_SYS_INSERT, [_sys_rec(r) for r in sys_rows])
+                t1 = time.time()
                 c.commit()
+                t2 = time.time()
+                if (t2 - t0) > _PERF_SLOW_SECONDS:
+                    _perf_log('insert_many rows=%d(log=%d,sys=%d) exec=%.2fs commit=%.2fs total=%.2fs wal=%.1fMB'
+                              % (len(rows), len(log_rows), len(sys_rows),
+                                 t1 - t0, t2 - t1, t2 - t0, _wal_size() / 1048576.0))
                 return
             except sqlite3.OperationalError as e:
                 try:

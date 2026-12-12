@@ -1,6 +1,35 @@
 SyslogAudit v3.2
 Release: 2026-11-10
 
+# v3.2-hotfix（2026-12-12）：把 WAL checkpoint 移出入库 commit 路径
+
+## 1. 背景：卡死根因从"prune 走错索引"收敛到"commit 内联 checkpoint"
+- 12-04 修复 prune 索引后，仍出现两次 90 秒级写库卡死（12-10 21:22 的 95 秒、12-11 14:58 的 92 秒）。
+- `stall.log` 自动栈取证显示：入库线程停在 `syslogd.py:346 → db.py:540 c.commit()`，
+  而 `_prune_loop` 在 `sleep(3600)`——**不是等 `_WRITE_LOCK`，也不是 prune**。
+- 12-11 那次 WAL 只有 32.9MB 也卡了 92 秒，说明"WAL 越大越久"只是加重因素。
+  真正可留在 commit 内部的工作只有一项：提交线程自己触发的 WAL checkpoint 回写 + fsync。
+
+## 2. 改动（db.py，两个文件级改动 + 一处埋点）
+- `_conn()`：`wal_autocheckpoint` 由 4000 改为 **0**，commit 不再顺带做 checkpoint。
+- 新增 `_checkpoint_loop()` / `start_checkpoint_thread()`：独立守护线程每 10 秒做一次
+  `PRAGMA wal_checkpoint(PASSIVE)`。PASSIVE 不阻塞写、不等待读者，慢也只慢在后台线程；
+  使用独立 autocommit 连接，避免残留读事务把 WAL 钉住。由 `init_db()` 启动（幂等）。
+- 新增写路径埋点：`insert_many` / `insert_log` 分别计时 `executemany` 与 `commit`，
+  总耗时超 5 秒写 `data/perf_YYYYMMDD.log`（含行数、exec/commit 分段、WAL 大小）；
+  checkpoint 线程自身耗时超 5 秒或 busy 也记一条。
+- 副作用：WAL 由后台线程主动回收，尺寸预期稳定在个位数到十几 MB；若后台线程异常，
+  `perf` 日志会有 `checkpoint ERROR` 行，`stall.log` 的 90 秒自愈仍然兜底。
+
+## 3. 判据（下次核查）
+- `data/perf_*.log` 是否出现 `commit=` 占大头的行 → 说明仍在 commit 内卡（转查 fsync/存储）；
+- 若只出现 `checkpoint ... XXs` 且入库无卡死 → 改动生效，卡点已移到后台线程；
+- `stall.log` 不再新增、`drop_*.log` 不生成、逐分钟无归零即为通过。
+
+## 4. 未改动
+- 入库仍是内存队列（50,000 条），架构级"入库拆进程 + 磁盘持久队列"未实施。
+- `config.py` 处于 skip-worktree（本机监听 192.168.x.x，仓库为 0.0.0.0），本次未改版本号字符串。
+
 # 相对 v3.1 的增量改进（v3.2）
 
 ## 1. 域名解析 worker 事件忙等修复（单核 100% CPU 空转，核心）
