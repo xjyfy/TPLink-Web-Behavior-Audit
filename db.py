@@ -14,8 +14,47 @@ import config
 # 消除 SQLite WAL 下多写者并发导致的 "database is locked"。
 _WRITE_LOCK = threading.Lock()
 
-# 日志清理分批大小：每批单独事务、批间释放写锁，避免长时间持锁阻塞入库
-_PRUNE_BATCH = 20000
+# 写锁持有者标记：prune / 回填这类"已知会长时间持锁"的操作登记自己的名字，
+# 入库线程的卡死守卫据此区分"清理在干活"与"真的卡死"，避免把正常清理误杀成卡死。
+_LOCK_HOLDER = {'who': '', 'since': 0.0}
+_PREV_HOLDER = threading.local()
+
+# 日志清理分批大小：每批单独事务、批间释放写锁，避免长时间持锁阻塞入库。
+# 22GB 库上删 2 万行曾实测单条 DELETE 跑到 90 秒级，降到 5000 让单次持锁可控。
+_PRUNE_BATCH = 5000
+
+
+class _wlock(object):
+    """带持有者标记的 _WRITE_LOCK 上下文（只用于 prune / 重算这类可识别的持锁者）。
+
+    insert_many 等入库路径仍直接用 _WRITE_LOCK：卡死守卫看到"没人登记"才知道
+    是自己卡住了，该自杀重启；看到 'prune' 则认为是清理在干活，继续等。
+    """
+
+    def __init__(self, who):
+        self.who = who
+
+    def __enter__(self):
+        _WRITE_LOCK.acquire()
+        prev = _LOCK_HOLDER['who']
+        _PREV_HOLDER.who = prev
+        _LOCK_HOLDER['who'] = self.who
+        _LOCK_HOLDER['since'] = time.time()
+        return self
+
+    def __exit__(self, *exc):
+        _LOCK_HOLDER['who'] = getattr(_PREV_HOLDER, 'who', '')
+        _LOCK_HOLDER['since'] = 0.0
+        _WRITE_LOCK.release()
+        return False
+
+
+def write_lock_holder():
+    """返回 (持有者标识, 已持锁秒数)；无人登记时返回 ('', 0.0)。供卡死守卫判断。"""
+    who = _LOCK_HOLDER['who']
+    if not who:
+        return '', 0.0
+    return who, time.time() - _LOCK_HOLDER['since']
 
 # ---- 慢写埋点：入库按 executemany / commit 分段计时，超阈值写 data/perf_YYYYMMDD.log ----
 # 用途：区分"卡在 SQL 执行"还是"卡在 commit（checkpoint/fsync）"，不必再挂 py-spy。
@@ -54,7 +93,6 @@ def _wal_size():
 # 每 10 秒做一次 PASSIVE checkpoint（不阻塞写、不等待读者）。慢也只慢在后台线程，
 # 不会再把入库线程卡住 90 秒。
 _CKPT_INTERVAL = 10.0
-_CKPT_SLOW_SECONDS = 5.0
 _ckpt = {'thread': None}
 
 # 入库分流口径：这两类留在 logs（行为审计 / 上网行为），其余全部进 sys_logs（设备管理日志）
@@ -298,7 +336,9 @@ def _checkpoint_loop():
             t0 = time.time()
             busy, total, ckpt = c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             dur = time.time() - t0
-            if dur > _CKPT_SLOW_SECONDS or busy:
+            # 阈值降到 1 秒：平时每轮不到 0.1 秒，只有"真在搬大堆帧"时才留痕，
+            # 便于和 perf 里的慢写按时间对齐，判断两者是否在抢 IO。
+            if dur >= 1.0 or busy:
                 _perf_log('checkpoint busy=%s frames=%s done=%s %.2fs wal=%.1fMB'
                           % (busy, total, ckpt, dur, _wal_size() / 1048576.0))
         except Exception as e:
@@ -320,6 +360,35 @@ def start_checkpoint_thread():
     t.start()
     _ckpt['thread'] = t
     return t
+
+
+def wal_truncate_if_large(min_mb=64):
+    """prune 结束后把 WAL 物理截断回几 MB。
+
+    PASSIVE checkpoint 只回写不回缩：帧数欠账可以一直是 0，但文件仍是历史水位
+    （实测涨到 4002MB 而欠账为 0）。TRUNCATE 会先补完回写再把文件缩到最小。
+    读者占用时返回 busy=1、不截断，属于预期情况，只留痕不报错。
+    """
+    size = _wal_size()
+    if size < min_mb * 1048576:
+        return
+    c = None
+    try:
+        c = sqlite3.connect(config.DB_PATH, timeout=10, isolation_level=None)
+        c.execute("PRAGMA busy_timeout=5000")
+        t0 = time.time()
+        busy, total, done = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        _perf_log('wal truncate busy=%s frames=%s done=%s %.2fs before=%.1fMB after=%.1fMB'
+                  % (busy, total, done, time.time() - t0,
+                     size / 1048576.0, _wal_size() / 1048576.0))
+    except Exception as e:
+        _perf_log('wal truncate ERROR %s' % e)
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 _local = threading.local()
@@ -1096,7 +1165,7 @@ def _backfill_one_hour(hour_dt):
     # 每条聚合语句一个独立事务：单次持锁只覆盖"1 小时 × 1 条语句"；
     # 语句之间释放写锁并短暂休眠，让 syslogd 的实时入库能插队写入。
     for sql, args in sqls:
-        with _WRITE_LOCK:
+        with _wlock('backfill'):
             c = _conn()
             try:
                 c.execute(sql, args)
@@ -1432,7 +1501,7 @@ def export_rows(start=None, end=None):
 
 def delete_range(start, end):
     total = 0
-    with _WRITE_LOCK:
+    with _wlock('prune'):
         # 分批删除大表，避免单个大事务长时间持锁导致 syslog 入库 database is locked
         while True:
             c = _conn()
@@ -1472,8 +1541,9 @@ def _run_short_stmt(sql, args):
     """单条语句一个独立事务：执行完立即释放进程内写锁并短暂让出，供入库线程插队。
 
     清理/重算里凡是可能"一条语句要跑几秒"的地方都走这里，绝不把多条语句圈进同一个事务。
+    持锁期间登记 'prune'，让卡死守卫知道这是清理在干活。
     """
-    with _WRITE_LOCK:
+    with _wlock('prune'):
         c = _conn()
         try:
             c.execute(sql, args)
@@ -1483,18 +1553,24 @@ def _run_short_stmt(sql, args):
     time.sleep(0.05)
 
 
-def prune(days, max_rows=200000):
+def prune(days, max_rows=100000):
     """删除早于 days 天的日志及对应汇总桶。
 
     分批执行：每批一个独立事务并在批间释放写锁 + 短暂休眠，让入库线程插队，
     避免长时间独占写锁导致 syslog 入库 database is locked；
     单轮最多删除 max_rows 行，未删完的部分由下一轮（每小时）继续。
+
+    每批持锁时登记 '_LOCK_HOLDER' = 'prune'，卡死守卫据此知道"是清理在干活"，
+    不会把正常清理误判成写库卡死而杀掉进程（12-18 01:12 就发生过一次误杀）。
     """
     cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
     total = 0
+    batches = 0
+    t_start = time.time()
+    wal_before = _wal_size()
     # 分批删除大表：SQLite 标准版不支持 DELETE ... LIMIT，改用 rowid 子查询取前 N 行
     while True:
-        with _WRITE_LOCK:
+        with _wlock('prune'):
             c = _conn()
             try:
                 cur = c.execute(
@@ -1506,9 +1582,10 @@ def prune(days, max_rows=200000):
             finally:
                 c.close()
         total += n
+        batches += 1
         if n < _PRUNE_BATCH or total >= max_rows:
             break
-        time.sleep(0.05)
+        time.sleep(0.2)
     # 同步汇总表：过期桶删除逐条短事务；重算只在"确实删掉过 logs 行"时才做，
     # 且每条重算语句单独一个事务——历史上正是"整组语句一个事务"把写锁独占几分钟，
     # 让入库线程排队、UDP 队列溢出丢包、前端趋势图归零。
@@ -1531,6 +1608,13 @@ def prune(days, max_rows=200000):
                 _run_short_stmt(sql, args)
     if total >= max_rows:
         print('[prune] 本轮删除 %d 行（达单轮上限），剩余留待下一轮' % total)
+    # 留痕：本轮清理一共花多久、删了多少、WAL 前后水位——用来判断 prune 是不是把 IO 吃满
+    cost = time.time() - t_start
+    if cost >= 5.0 or total:
+        _perf_log('prune rows=%d batches=%d %.1fs wal_before=%.1fMB wal_after=%.1fMB'
+                  % (total, batches, cost, wal_before / 1048576.0, _wal_size() / 1048576.0))
+    # prune 之后顺带把 WAL 物理截断，防止"欠账为 0 但文件涨到 GB 级"
+    wal_truncate_if_large()
     return total
 
 

@@ -1,6 +1,46 @@
 SyslogAudit v3.2
 Release: 2026-11-10
 
+# v3.2-hotfix2（2026-12-18）：WAL 到 GB 级 + prune 持锁误杀 + 任务 72 小时超时
+
+## 1. 背景：hotfix1 扛住了高峰，但 12-18 凌晨暴露两个新问题
+- 12-12 09:32 → 12-18 00:57 六天零 `stall.log` 新增，含 12-15/16/17 三个工作日
+  （峰值小时 13.1–18.8 万行）——"checkpoint 移出 commit"本身是稳的。
+- 但 WAL 文件一路涨到 **4002.4MB**（`PASSIVE` 帧数欠账始终为 0，是水位不是积压）。
+- 00:58–01:03 出现真实慢写，`perf` 首次抓到分段：
+  `exec 2.02→79.66s`、`commit 5.17→61.23s`。**exec 比 commit 更慢**，
+  且当时 `_wal_ckpt` 在 sleep、`_prune_loop` 在 sleep → 瓶颈不在 checkpoint。
+- 01:12 第二次被杀：栈显示 `_prune_loop` 在 `db.py:1500` 执行 `DELETE` 持写锁，
+  入库线程卡在 `with _WRITE_LOCK`。**是 90 秒守卫把正常清理误判成写库卡死。**
+- 另外 `\SyslogWatchdog` 的 `ExecutionTimeLimit=PT72H`：12-17 20:42 看门狗被任务计划
+  终止（Result 0x41306），app 变孤儿，01:04 自杀后无人拉起，**停服 5.5 分钟**。
+
+## 2. 改动
+- `db.py`
+  - `_PRUNE_BATCH` 20000 → **5000**（22GB 库上删 2 万行单条 DELETE 实测 90 秒级）；
+    `prune(max_rows)` 200000 → **100000**，批间让出 0.2 秒。
+  - 新增 `_wlock(who)` / `write_lock_holder()`：清理类持锁时登记 `'prune'` / `'backfill'`，
+    入库路径仍用裸 `_WRITE_LOCK`（不登记 = 自己卡住）。
+  - 新增 `wal_truncate_if_large()`：prune 结束后若 WAL > 64MB 就做一次
+    `wal_checkpoint(TRUNCATE)` 把文件缩回去（读者占用时返回 busy，不报错）。
+  - `prune` 每轮写一条 `perf` 记录（rows/batches/耗时/WAL 前后），用于判断清理是否吃满 IO。
+  - checkpoint 线程的留痕阈值 5.0s → 1.0s，便于和慢写按时间对齐。
+- `syslogd.py`
+  - `_write_guard()` 区分持锁者：`prune`/`backfill` 持锁且未超 **900 秒** → 只在 `stall.log`
+    留一行"已知清理，继续等待"，**不再杀进程**；无人登记或超 900 秒 → 仍按原逻辑退出重启。
+    卡死消息里附带持锁者与持锁时长。
+- 计划任务 `\SyslogWatchdog`：`ExecutionTimeLimit` PT72H → **PT0S（无限制）**。
+
+## 3. 判据
+- `perf_*.log` 出现 `prune rows=... 耗时` 且与慢写不重叠 → 清理不再拖累入库；
+- 出现 `wal truncate ... after=X MB` → WAL 不再堆到 GB 级；
+- `stall.log` 只出现"写库等待…属已知清理/回填" → 误杀已消除；
+- 若仍出现 `写库卡死…持锁者=self`，说明卡点在入库自身，转查存储/过滤驱动。
+
+## 4. 未改动
+- 入库仍是内存队列（50,000 条），架构级"拆进程 + 磁盘持久队列"仍未实施。
+- `config.py` 仍 skip-worktree（本机 192.168.x.x，仓库 0.0.0.0）。
+
 # v3.2-hotfix（2026-12-12）：把 WAL checkpoint 移出入库 commit 路径
 
 ## 1. 背景：卡死根因从"prune 走错索引"收敛到"commit 内联 checkpoint"

@@ -38,6 +38,11 @@ _RX_STATS = {'dropped': 0, 'processed': 0, 'batches': 0}
 # 单次写库卡住（SQLite 写调用内部挂死，busy_timeout 管不到）时由 _write_guard 兜底。
 _WRITE_STATE = {'start': 0.0, 'rows': 0}
 _WRITE_STALL_SECONDS = 90
+# 已知会长时间持锁的清理类操作（db 侧登记的名字）。它们持锁时入库变慢是预期的，
+# 杀掉进程只会丢掉队列里的日志，没有自愈价值——所以放宽到 _WRITE_STALL_HARD_SECONDS 才认死。
+_KNOWN_LONG_HOLDERS = ('prune', 'backfill')
+_WRITE_STALL_HARD_SECONDS = 900
+_GUARD_STATE = {'warned_for': 0.0}
 
 # 丢包留痕：按天分文件，每次丢弃都写一行，不再只打 1/500。
 _drop_fh = {'day': None, 'fh': None}
@@ -85,30 +90,61 @@ def _dump_stall_stacks(tag):
 
 
 def _write_guard():
-    """daemon 线程：单次写库超过阈值即判定卡死，留痕后退出进程，由 watchdog 拉起。"""
+    """daemon 线程：单次写库超过阈值即判定卡死，留痕后退出进程，由 watchdog 拉起。
+
+    区分三种情形：
+    - 没人登记持锁（写锁在入库线程自己手里）→ 真卡死，按 _WRITE_STALL_SECONDS 退出；
+    - 持锁者是 prune / backfill → 清理在干活，入库排队是预期的，只在 stall.log 留一行，
+      超过 _WRITE_STALL_HARD_SECONDS 才仍然认死（防止清理自己挂死）；
+    - 锁已空闲、进程却还是慢 → 同样按真卡死处理。
+    """
     while True:
         time.sleep(5)
         st = _WRITE_STATE['start']
-        if st and (time.time() - st) > _WRITE_STALL_SECONDS:
-            msg = ('[syslog] 写库卡死 %.0f 秒（本批 %d 条），主动退出等待 watchdog 重启'
-                   % (time.time() - st, _WRITE_STATE['rows']))
-            try:
-                print(msg, flush=True)
-            except Exception:
-                pass
-            try:
-                wal = os.path.join(config.DATA_DIR, 'syslog.db-wal')
-                qsize = _RX_QUEUE.qsize()
-                extra = 'queue=%d wal=%s' % (qsize, (os.path.getsize(wal) if os.path.exists(wal) else 'NA'))
-            except Exception:
-                extra = ''
-            try:
-                with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
-                    f.write('%s %s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg, extra))
-            except Exception:
-                pass
-            _dump_stall_stacks(msg)
-            os._exit(3)
+        if not st:
+            _GUARD_STATE['warned_for'] = 0.0
+            continue
+        elapsed = time.time() - st
+        if elapsed <= _WRITE_STALL_SECONDS:
+            continue
+        try:
+            who, held = db.write_lock_holder()
+        except Exception:
+            who, held = '', 0.0
+        if who in _KNOWN_LONG_HOLDERS and elapsed < _WRITE_STALL_HARD_SECONDS:
+            if not _GUARD_STATE['warned_for']:
+                _GUARD_STATE['warned_for'] = st
+                msg = ('[syslog] 写库等待 %.0f 秒：%s 正持写锁 %.0f 秒，属已知清理/回填，继续等待'
+                       % (elapsed, who, held))
+                try:
+                    print(msg, flush=True)
+                except Exception:
+                    pass
+                try:
+                    with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
+                        f.write('%s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
+                except Exception:
+                    pass
+            continue
+        msg = ('[syslog] 写库卡死 %.0f 秒（本批 %d 条，持锁者=%s 已持 %.0f 秒），主动退出等待 watchdog 重启'
+               % (elapsed, _WRITE_STATE['rows'], who or 'self', held))
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+        try:
+            wal = os.path.join(config.DATA_DIR, 'syslog.db-wal')
+            qsize = _RX_QUEUE.qsize()
+            extra = 'queue=%d wal=%s' % (qsize, (os.path.getsize(wal) if os.path.exists(wal) else 'NA'))
+        except Exception:
+            extra = ''
+        try:
+            with open(os.path.join(config.DATA_DIR, 'stall.log'), 'a', encoding='utf-8') as f:
+                f.write('%s %s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg, extra))
+        except Exception:
+            pass
+        _dump_stall_stacks(msg)
+        os._exit(3)
 
 
 def refresh_disabled_devices():
