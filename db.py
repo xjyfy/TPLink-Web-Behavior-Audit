@@ -451,8 +451,8 @@ def init_db():
                       (config.DEFAULT_ADMIN_USER, hash_pw(config.DEFAULT_ADMIN_PASS)))
     c.commit()
     c.close()
-    # 后台 checkpoint：把 WAL 回写与入库 commit 解耦（详见 _checkpoint_loop）
-    start_checkpoint_thread()
+    # 后台 checkpoint 线程只由入库进程（ingestd）显式启动：
+    # Web 进程只读，不需要也不应该再开一个 checkpoint 线程。
 
 
 def hash_pw(pw, salt=None):

@@ -31,8 +31,6 @@ def _icon_urlopen(url, timeout=5):
     return opener.open(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}),
                        timeout=timeout)
 import parser
-import syslogd
-import domain_resolver
 
 app = Flask(__name__)
 app.config['APP_VERSION'] = config.APP_VERSION
@@ -791,8 +789,7 @@ def api_device_toggle():
     if not ip:
         return jsonify({'ok': False, 'error': '缺少 device_ip'}), 400
     ok, err = db.set_device_enabled(ip, enabled)
-    if ok:
-        syslogd.refresh_disabled_devices()
+    # 入库进程（ingestd）每 2 秒自动刷新禁用集合，无需跨进程通知
     return jsonify({'ok': True}) if ok else (jsonify({'ok': False, 'error': err}), 400)
 
 
@@ -847,9 +844,9 @@ def api_set_settings():
 @login_required
 @mutate_required
 def api_resolver_reset():
-    """手动重置域名解析熔断状态（不重启服务）。"""
-    domain_resolver.reset()
-    return jsonify({'ok': True, 'msg': '已重置域名解析熔断'})
+    """手动重置域名解析熔断：写 settings 信号，入库进程 2 秒内执行（跨进程）。"""
+    db.set_setting('resolver_reset', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    return jsonify({'ok': True, 'msg': '已通知入库进程重置域名解析熔断'})
 
 
 @app.route('/api/resolver/clear_cache', methods=['POST'])
@@ -888,28 +885,26 @@ def api_list_excluded_ips():
 @login_required
 @mutate_required
 def api_add_excluded_ip():
-    """添加排除 IP，立即刷新 syslogd 过滤集合。"""
+    """添加排除 IP（入库进程 2 秒内自动生效）。"""
     data = request.get_json(force=True)
     ip = str(data.get('ip', '')).strip()
     note = str(data.get('note', '')).strip()
     ok, msg = db.add_excluded_ip(ip, note)
     if not ok:
         return jsonify({'ok': False, 'error': msg}), 400
-    syslogd.refresh_excluded_ips()
-    return jsonify({'ok': True, 'msg': f'已添加排除 IP {ip}'})
+    return jsonify({'ok': True, 'msg': f'已添加排除 IP {ip}（入库进程 2 秒内生效）'})
 
 
 @app.route('/api/admin/excluded_ips', methods=['DELETE'])
 @login_required
 @mutate_required
 def api_remove_excluded_ip():
-    """移除排除 IP，立即刷新 syslogd 过滤集合。"""
+    """移除排除 IP（入库进程 2 秒内自动生效）。"""
     ip = request.args.get('ip', '').strip()
     if not ip:
         return jsonify({'ok': False, 'error': '缺少 ip 参数'}), 400
     db.remove_excluded_ip(ip)
-    syslogd.refresh_excluded_ips()
-    return jsonify({'ok': True, 'msg': f'已移除排除 IP {ip}'})
+    return jsonify({'ok': True, 'msg': f'已移除排除 IP {ip}（入库进程 2 秒内生效）'})
 
 
 @app.route('/api/restart', methods=['POST'])
@@ -1050,32 +1045,10 @@ def api_import_csv():
 
 
 # ---------- 启动 ----------
-def _prune_loop():
-    time.sleep(60)  # 首轮延迟 60 秒，避开启动期 backfill/入库高峰，减少写锁竞争
-    while True:
-        try:
-            days = int(db.get_setting('keep_days', config.KEEP_DAYS))
-            db.prune(days)
-        except Exception as e:
-            print('[prune]', e)
-        time.sleep(3600)  # 每小时清理一次
-
-
+# v3.3 架构：本进程只做 Web（只读查询 + 管理写）。
+# 收包在 receiver.py，入库/prune/backfill/checkpoint/域名解析在 ingestd.py，
+# 三个子进程由 watchdog.py（SYSTEM 计划任务）统一托管、各自独立拉起。
 if __name__ == '__main__':
     db.init_db()
-    # 一次性迁移：把 logs 里"非行为审计/非上网行为"的历史记录搬到 sys_logs 并删除，
-    # 完成后写 settings 标记，后续启动直接跳过。放在收包线程启动之前执行，
-    # 避免迁移的大事务与实时入库抢写锁。
-    try:
-        n = db.migrate_sys_logs_if_needed()
-        if n:
-            print(f"[migrate] 已把 {n} 条设备系统日志迁入 sys_logs")
-    except Exception as e:
-        print('[migrate] 迁移失败（服务继续启动，下次启动会重试）:', e)
-    threading.Thread(target=db.backfill_hourly, kwargs={'should_pause': syslogd.is_busy},
-                     daemon=True).start()  # 后台回填 hourly 汇总表（入库忙时自动让路）
-    syslogd.start_async()
-    domain_resolver.start()
-    threading.Thread(target=_prune_loop, daemon=True).start()
     print(f"[web] 后台地址 http://localhost:{config.WEB_PORT}")
     app.run(host=config.WEB_HOST, port=config.WEB_PORT, debug=False)

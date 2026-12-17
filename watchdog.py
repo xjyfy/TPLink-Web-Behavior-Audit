@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-"""看门狗：启动 app.py，若进程退出则 5 秒后自动重启，并把输出记录到 data/service.log。
-配合 SYSTEM 开机自启使用，解决"服务中途退出后无人拉起"的问题。
+"""看门狗：托管三个子进程，各自独立拉起，输出统一记录到 data/service.log。
+
+v3.3 架构：receiver.py（收包写 spool）/ ingestd.py（入库+维护）/ app.py（Web）。
+任一子进程退出只重启它自己：入库卡死被守卫杀掉时，收包与 Web 不受影响，
+spool 持久化保证不丢日志。配合 SYSTEM 计划任务 \\SyslogWatchdog 开机自启。
 """
 import os
 import subprocess
@@ -8,10 +11,16 @@ import sys
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.join(BASE_DIR, "app.py")
 LOG_DIR = os.path.join(BASE_DIR, "data")
 LOG = os.path.join(LOG_DIR, "service.log")
-EXE = sys.executable  # 用运行看门狗的同款 Python 启动 app.py
+EXE = sys.executable  # 用运行看门狗的同款 Python 启动子进程
+
+# (脚本, 退出后重启等待秒数)
+CHILDREN = [
+    ("receiver.py", 1),
+    ("ingestd.py", 5),
+    ("app.py", 5),
+]
 
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -20,47 +29,59 @@ def stamp():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def start_app():
-    log = open(LOG, "a", encoding="utf-8")
-    log.write(f"\n===== [{stamp()}] 启动 app.py (pid 待定) =====\n")
-    log.flush()
-    # 强制子进程用 UTF-8 输出：看门狗本身按 UTF-8 写日志，
-    # 若 app 输出走系统默认 GBK，同一文件就会变成两种编码混排，事后无法统一解读。
+def logline(msg):
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(f"[{stamp()}] {msg}\n")
+
+
+def start_child(script, log):
+    # 强制子进程 UTF-8 输出，避免 service.log 混排 GBK/UTF-8
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
-    p = subprocess.Popen(
-        [EXE, APP],
+    return subprocess.Popen(
+        [EXE, os.path.join(BASE_DIR, script)],
         stdout=log,
         stderr=subprocess.STDOUT,
         cwd=BASE_DIR,
         env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    return p, log
 
 
 def main():
-    with open(LOG, "a", encoding="utf-8") as bootlog:
-        bootlog.write(f"[{stamp()}] watchdog 启动, python={EXE}\n")
-    while True:
+    logline(f"watchdog 启动, python={EXE}, children={[c[0] for c in CHILDREN]}")
+    state = {}
+    for script, delay in CHILDREN:
+        log = open(LOG, "a", encoding="utf-8")
+        log.write(f"\n===== [{stamp()}] 启动 {script} =====\n")
+        log.flush()
         try:
-            p, log = start_app()
+            p = start_child(script, log)
+            state[script] = {"p": p, "log": log, "delay": delay, "restart_at": 0.0}
         except Exception as e:
-            with open(LOG, "a", encoding="utf-8") as f:
-                f.write(f"[{stamp()}] 启动 app 失败: {e}\n")
-            time.sleep(10)
-            continue
-        try:
-            code = p.wait()
-        finally:
-            try:
-                log.close()
-            except Exception:
-                pass
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(f"[{stamp()}] app.py 已退出 (code={code})，5 秒后自动重启\n")
-        time.sleep(5)
+            logline(f"启动 {script} 失败: {e}")
+            state[script] = {"p": None, "log": log, "delay": delay,
+                             "restart_at": time.time() + 10}
+    while True:
+        time.sleep(1)
+        now = time.time()
+        for script, st in state.items():
+            p = st["p"]
+            if p is None:
+                if now >= st["restart_at"]:
+                    try:
+                        st["p"] = start_child(script, st["log"])
+                        logline(f"{script} 已重新启动")
+                    except Exception as e:
+                        logline(f"启动 {script} 失败: {e}")
+                        st["restart_at"] = now + 10
+                continue
+            code = p.poll()
+            if code is not None:
+                logline(f"{script} 已退出 (code={code})，{st['delay']} 秒后自动重启")
+                st["p"] = None
+                st["restart_at"] = now + st["delay"]
 
 
 if __name__ == "__main__":
