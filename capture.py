@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """原始日志分流启动器（控制端）。
 
-作用：创建 data/capture_ctl.txt 标记，开启 syslogd 的"原始日志分流"——
+作用：创建 data/capture_ctl.txt 标记，开启 receiver 的"原始日志分流"——
 把最近收到的 上网行为 / behavior_ctl 两类原始日志，各写到一个文本文件；
 N 分钟后自动关闭分流并退出。
 
 用法：python capture.py [分钟数]     # 默认 30 分钟
-数据由运行中的主服务（syslogd）写入，本脚本只负责开关标记与显示进度，
+数据由运行中的接收进程（receiver.py）写入，本脚本只负责开关标记与显示进度，
 不监听端口、不占用 514，也不影响正常入库。
 """
 import os

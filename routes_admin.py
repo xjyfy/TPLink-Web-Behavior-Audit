@@ -278,16 +278,16 @@ def api_remove_excluded_ip():
 @login_required
 @mutate_required
 def api_restart():
-    """重启服务：直接退出本进程，由 SYSTEM 计划任务的 watchdog 5 秒内拉起。
+    """重启 Web 进程：直接退出本进程，由 watchdog 5 秒内拉起。
 
-    旧实现走 restart.bat 另起野 watchdog，脱离计划任务体系，
-    下次开机会与任务实例形成双实例——已废弃。
+    v3.3 三进程架构下只影响 Web 界面；收包（receiver）与入库（ingestd）不受影响。
+    旧实现走 restart.bat 另起野 watchdog，脱离计划任务体系，已废弃。
     """
     def _die():
         time.sleep(1.0)  # 先让 HTTP 响应发出去
         os._exit(0)
     threading.Thread(target=_die, daemon=True).start()
-    return jsonify({'ok': True, 'msg': '服务正在重启，约 5 秒后恢复...'})
+    return jsonify({'ok': True, 'msg': 'Web 进程正在重启，约 5 秒后恢复（收包与入库不受影响）...'})
 
 
 # ---------- 改密 ----------

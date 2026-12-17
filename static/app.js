@@ -531,7 +531,7 @@ if (document.getElementById('exportBtn')) {
     loadCacheCount();
   };
   document.getElementById('restartBtn').onclick = async () => {
-    if (!confirm('确认重启服务？重启期间约 3 秒无法访问。')) return;
+    if (!confirm('确认重启 Web 界面进程？约 5 秒无法访问页面；日志接收与入库不受影响。')) return;
     const r = await fetch('/api/restart', {method:'POST'}).then(r=>r.json());
     document.getElementById('restartResult').textContent = r.msg || '重启中...';
     setTimeout(() => window.location.href = '/', 3000);

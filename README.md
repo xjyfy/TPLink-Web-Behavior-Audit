@@ -1,4 +1,4 @@
-# TPLink 上网行为审计（SyslogAudit）v3.2
+# TPLink 上网行为审计（SyslogAudit）v3.3
 
 一款**替代 TP-Link 官方审计软件**的开源上网行为审计系统。面向 TP-Link ER3228ET（理论上所有tplink带行为审计的企业路由器都支持） 等支持 syslog 远程日志的路由器/网络设备，自动采集终端上网日志并提供现代化的 **Web 可视化审计后台**。
 
@@ -10,7 +10,7 @@
 
 | 维度 | 官方审计软件 | 本系统（SyslogAudit） |
 |---|---|---|
-| 安装 | 必须特殊版本的vbox安装，环境依赖多，易失败 | 拷贝文件夹 → 右键 `install.bat` 以管理员运行，**一键完成**（自动装 Python/依赖/防火墙/开机自启） |
+| 安装 | 必须特殊版本的vbox安装，环境依赖多，易失败 | 拷贝文件夹 → 装依赖 → 管理员运行 `tools\setup_autostart.ps1` 注册开机自启 |
 | 依赖 | 需要外网安装环境 | 内置离线依赖包（`packages/`），无需外网 |
 | 界面 | 简陋、路由器完全只有一个列表（见下方对比截图） | 现代 Web 后台：总览仪表盘、日志查询、终端管理、用户管理、统计报表、导出与清理 |
 | 稳定性 | — | 看门狗自愈（进程崩溃 5 秒自动重启），日志留痕 |
@@ -64,16 +64,15 @@
 
   ![导出与清理](docs/screenshots/07-导出与清理.png)
 
-## 安装步骤（v3.2，Windows 10 / Server 2016+）
+## 安装步骤（v3.3，Windows 10 / Server 2016+）
 
 1. **拷贝**：将整个 `syslog` 文件夹拷贝到目标机器任意目录（**路径不要含中文和空格**，如 `D:\syslog\`）。
-2. **一键安装**：右键 `install.bat` → **以管理员身份运行**。脚本自动完成：
-   - 检测/安装 Python 3.11（自动 `winget` 安装）；
-   - 安装依赖（优先本地 `packages/` 离线包，失败自动回退清华 PyPI 镜像）；
-   - 创建 `data/` 数据目录（数据库）；
+2. **安装与注册自启**（管理员 PowerShell）：
+   - 安装 Python 3.11，`pip install -r requirements.txt`（可用本地 `packages/` 离线包）；
    - 防火墙放行 **UDP 514**（收日志）与 **TCP 8080**（网页）；
-   - 注册 **SYSTEM 开机自启**（无需登录即运行），经看门狗自愈；
-   - 启动服务并验证。
+   - 运行 `tools\setup_autostart.ps1 -SwitchNow`：注册 **SYSTEM 开机自启**计划任务
+     `\SyslogWatchdog`（无需登录即运行），看门狗托管 receiver/ingestd/web 三进程自愈；
+   - 脚本自动验证 514/8080 监听。
 3. **访问后台**：浏览器打开 `http://服务器实体网卡IP:8080/`，默认账号 `admin` / 密码 `admin123`，**登录后立即修改密码**。
 4. **配置路由器日志指向**（TP-Link ER3228ET）：
    - 系统工具 → 远程日志；
@@ -85,28 +84,31 @@
 
 | 操作 | 方式 |
 |---|---|
-| 重启服务 | 网页"导出与清理"页底部"重启服务"，或双击 `restart.bat` |
-| 停止服务 | 双击 `stop.bat` |
-| 查看日志 | 网页"日志查询"页 |
+| 重启 Web 界面 | 网页"导出与清理"页底部"重启 Web 界面"（只重启 Web，收包/入库不受影响） |
+| 重启单个子进程 | 管理员 PowerShell `Stop-Process -Id <PID>`，看门狗自动拉起 |
+| 停止全部服务 | `Stop-ScheduledTask -TaskName SyslogWatchdog` 后结束三个子进程（见 `docs/架构与运维_v3.3_2026-12-18.md`） |
+| 查看日志 | 网页"日志查询"页；运行日志 `data/service.log` |
 | 修改保留天数 | 网页"导出与清理"页系统设置（默认 30 天，每小时自动清理） |
-| 卸载自启 | 双击 `uninstall_service.bat` |
-| 完全卸载+清空数据 | 双击 `uninstall_clean.bat` |
+| 卸载自启 | `Unregister-ScheduledTask -TaskName SyslogWatchdog` |
 
 ## 目录结构
 
 ```
 syslog/
-├── app.py / config.py / db.py / parser.py / syslogd.py / metrics.py   # 主程序
-├── domain_resolver.py         # 域名/IP ↔ 网站名解析（带 24h 缓存）
-├── watchdog.py                # 服务看门狗（自愈 + 日志）
-├── install.bat                # 一键安装
-├── install_service.bat        # 注册开机自启（指向看门狗）
-├── restart.bat / stop.bat     # 重启 / 停止
-├── uninstall_service.bat / uninstall_clean.bat
+├── app.py                     # Web 入口（薄）：注册路由 + app.run
+├── webctx.py                  # Flask app/登录与角色装饰器/TTL 缓存
+├── routes_pages/stats/logs/admin/icons.py   # 按职责拆分的路由
+├── receiver.py                # UDP 514 收包 → spool（零 DB 依赖）
+├── ingestd.py                 # 消费 spool 入库 + prune/backfill/checkpoint/域名解析
+├── spool.py                   # 磁盘持久队列（按分钟滚动 + 原子位点）
+├── watchdog.py                # 看门狗：托管三子进程，各自独立拉起
+├── db/                        # 数据层包：schema/core/ingest/query/lookup/admin/maint
+├── config.py / parser.py / metrics.py / domain_resolver.py
+├── tools/setup_autostart.ps1  # 注册 SYSTEM 开机自启（\SyslogWatchdog）
 ├── requirements.txt
 ├── packages/                  # 离线依赖包（8 个 wheel）
 ├── templates/ / static/       # 网页模板与前端资源（含 users.html 用户管理页）
-├── docs/screenshots/          # 界面截图
+├── docs/                      # 架构与运维文档、界面截图
 ├── VERSION.txt                # 版本说明
 └── 修改记录.md                # 完整修改记录
 ```
@@ -117,6 +119,7 @@ Python 3.10+、Flask、SQLite、psutil；前端原生 HTML/CSS/JS + ECharts 图�
 
 ## 版本
 
+- **v3.3**（2026-12-18）：全面审查后止血修复（/api/clear 重写、summary 预聚合毫秒级、导入分批、解析缓存分态 TTL 等）+ **三进程架构**（receiver/ingestd/web + spool 磁盘持久队列，入库崩溃不丢日志）+ 大文件拆分（db 包/路由模块，全部 <450 行）+ 泄露 token 吊销与仓库历史清理。详见 `VERSION.txt` 与 `docs/架构与运维_v3.3_2026-12-18.md`。
 - **v3.2**（2026-11-10）：修复 `domain_resolver` 事件忙等导致的单核 100% CPU 空转（100% → 约 7%）、域名解析配置改为一次读取 + 5 秒 TTL 缓存、已解析域名加 24 小时内存命中表并限制每轮处理量、缓存改批量查询与模块级线程池、只读查询改用线程本地连接复用、聚合表维护改 `executemany` 批量提交。详见 `VERSION.txt`。
 - **v3.1**（2026-11-05）：修复 syslog 接收端吞吐瓶颈（接收/处理分离 + 批量入库，留存率 12% → 99.9%+）、DNS/网站名解析与 24h 缓存、终端"最后在线"改由入库路径维护、终端管理新增长期离线（1/3/6 个月）筛选、数据清理 `DELETE ... LIMIT` 语法错误与启动期 `database is locked` 修复、导出与清理页补充上网行为日志说明。详见 `VERSION.txt`。
 - **v3.0**（2026-10-29）：应用类别统计表+日志类别多选下拉、用户管理（系统管理员/管理员/审计）、设备禁用/启用、终端在线着色、终端完整列表展开 Top10 应用/网站、日志查询导出 CSV、终端 CSV 导入导出/搜索/删除。详见 `修改记录.md`。

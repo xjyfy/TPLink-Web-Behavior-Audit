@@ -1,5 +1,33 @@
-SyslogAudit v3.2
-Release: 2026-11-10
+SyslogAudit v3.3
+Release: 2026-12-18
+
+# v3.3（2026-12-18）：全面审查后的止血修复 + 三进程架构改造
+
+## A 阶段（止血，commit 2d82e7e）
+- D1 `delete_range` 重写：rowid 子查询分批 + `_wlock('prune')` + 逐条短事务重算
+  （本机 SQLite 3.45.1 不支持 DELETE...LIMIT，/api/clear 此前完全坏）。
+- D7 summary 全改预聚合表（hourly_total/hourly_hosts/hourly_domain），毫秒级返回。
+- D3 /api/restart 改延迟 1 秒 os._exit(0) 由 watchdog 拉起（不再起野 watchdog）。
+- D4 import_csv 按 5000/批短事务；import_host_rows 持锁登记 'import'，守卫白名单同步。
+- D14 域名解析缓存区分终态（24h）与排队态（600s），白天新域名不再等一天。
+- P6 ttl_cache 写入时淘汰过期项；D6 metrics 网卡速率 /128→/1024；D2 删 urllib 死行。
+- 死代码清理：insert_log/_agg_insert/list_hosts/_recalc_hour/_recalc_min10。
+
+## 安全（commit fcc5cc7）
+- 泄露 token 吊销换新（只存 settings）；图标代理改读 settings 键 icon_proxy；
+  public 仓库历史 git-filter-repo 重写 + force push，旧哈希映射见
+  docs/架构与运维_v3.3_2026-12-18.md 第四节。
+
+## B 阶段（结构改造，commits 8467866 / 04fdf20 / 8dcfc4e）
+- 三进程：receiver.py（UDP→spool，零 DB）/ ingestd.py（入库+prune+backfill+
+  checkpoint+解析，守卫只杀自己）/ app.py（纯 Web）；watchdog 托管、各自拉起。
+- spool.py 磁盘持久队列：按分钟滚动 + 原子位点，at-least-once，
+  入库崩溃/重启不丢日志（杀 ingestd 实测按分钟计数无缺口）。
+- db.py(2001行) → db/ 包 7 模块（全部 <450 行），db.X 接口不变，73 公开名核验。
+- app.py(1055行) → webctx + 5 路由模块 + 24 行入口，60 条路由逐条一致。
+- syslogd.py 退役；tools/setup_autostart.ps1 任务名同步 SyslogWatchdog。
+- 判据：stall.log 零新增、drop 无、WAL 稳定 MB 级、prune 1.3–6.0s、
+  /api/clear 合成数据双表删除+聚合重算全通过。
 
 # v3.2-hotfix2（2026-12-18）：WAL 到 GB 级 + prune 持锁误杀 + 任务 72 小时超时
 
