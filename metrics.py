@@ -45,8 +45,8 @@ def host_metrics():
         'cpu': round(cpu, 1),
         'mem': round(mem.percent, 1),
         'disk': round(disk.percent, 1),
-        'up_kbps': round(up_rate / 128, 1),     # bytes/s -> KB/s
-        'down_kbps': round(down_rate / 128, 1),
+        'up_kbps': round(up_rate / 1024, 1),     # bytes/s -> KB/s（旧值 /128 实为 kbit/s，与前端 KB/s 标签差 8 倍）
+        'down_kbps': round(down_rate / 1024, 1),
         'cpu_cores': cores,
         'mem_total_gb': round(mem.total / 2 ** 30, 1),
         'disk_total_gb': round(disk.total / 2 ** 30, 1),

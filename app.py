@@ -87,7 +87,8 @@ _STAT_CACHE_LOCK = threading.Lock()
 
 def ttl_cache(seconds=10):
     """装饰器：以 函数名 + 请求参数 为 key，缓存视图返回的数据结果 seconds 秒。
-    仅用于返回 JSON 数据的统计视图；key 含 request.args，可按时间范围/limit 区分。"""
+    仅用于返回 JSON 数据的统计视图；key 含 request.args，可按时间范围/limit 区分。
+    写入时顺手淘汰全部过期项：key 含精确到秒的时间参数，只写不清会无限增长。"""
     def deco(fn):
         @wraps(fn)
         def wrapper(*a, **kw):
@@ -95,11 +96,13 @@ def ttl_cache(seconds=10):
             now = time.time()
             with _STAT_CACHE_LOCK:
                 hit = _STAT_CACHE.get(key)
-                if hit and now - hit[0] < seconds:
+                if hit and now < hit[0]:
                     return hit[1]
             result = fn(*a, **kw)
             with _STAT_CACHE_LOCK:
-                _STAT_CACHE[key] = (now, result)
+                for k in [k for k, v in _STAT_CACHE.items() if now >= v[0]]:
+                    _STAT_CACHE.pop(k, None)
+                _STAT_CACHE[key] = (now + seconds, result)
             return result
         return wrapper
     return deco
@@ -387,7 +390,6 @@ def app_icon(app_name):
                 break
     if direct_url:
         try:
-            req = urllib.request.Request(direct_url, headers={'User-Agent': 'Mozilla/5.0'})
             with _icon_urlopen(direct_url, timeout=5) as resp:
                 data = resp.read()
             if len(data) > 100:
@@ -910,13 +912,16 @@ def api_remove_excluded_ip():
 @login_required
 @mutate_required
 def api_restart():
-    """重启服务：先返回响应，再由独立脚本杀掉当前进程并重启。"""
-    import subprocess, sys, os
-    bat = os.path.join(config.BASE_DIR, 'restart.bat')
-    # 用 cmd /c start 脱离当前进程
-    subprocess.Popen(['cmd', '/c', 'start', '', '/min', bat],
-                     cwd=config.BASE_DIR, shell=True)
-    return jsonify({'ok': True, 'msg': '服务将在 2 秒后重启...'})
+    """重启服务：直接退出本进程，由 SYSTEM 计划任务的 watchdog 5 秒内拉起。
+
+    旧实现走 restart.bat 另起野 watchdog，脱离计划任务体系，
+    下次开机会与任务实例形成双实例——已废弃。
+    """
+    def _die():
+        time.sleep(1.0)  # 先让 HTTP 响应发出去
+        os._exit(0)
+    threading.Thread(target=_die, daemon=True).start()
+    return jsonify({'ok': True, 'msg': '服务正在重启，约 5 秒后恢复...'})
 
 
 # ---------- 导出 / 清空 ----------
@@ -1029,10 +1034,15 @@ def api_import_csv():
             'app_name': fields.get('app_name'),
             'dns_query': fields.get('dns_query'),
         })
-    db.insert_many(rows)
+    # 分批入库：每批一个独立短事务，避免大 CSV 一个巨型事务长时间独占写锁，
+    # 把实时入库拖过 90 秒守卫阈值（导入期间进程被误杀、整批丢失）。
+    imported = 0
+    for i in range(0, len(rows), 5000):
+        db.insert_many(rows[i:i + 5000])
+        imported += len(rows[i:i + 5000])
     for mac, ip, ts in host_updates:
         db.upsert_host(mac, ip, ts)
-    return jsonify({'ok': True, 'imported': len(rows), 'hosts': len(host_updates)})
+    return jsonify({'ok': True, 'imported': imported, 'hosts': len(host_updates)})
 
 
 # ---------- 启动 ----------

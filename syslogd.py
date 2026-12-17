@@ -38,9 +38,9 @@ _RX_STATS = {'dropped': 0, 'processed': 0, 'batches': 0}
 # 单次写库卡住（SQLite 写调用内部挂死，busy_timeout 管不到）时由 _write_guard 兜底。
 _WRITE_STATE = {'start': 0.0, 'rows': 0}
 _WRITE_STALL_SECONDS = 90
-# 已知会长时间持锁的清理类操作（db 侧登记的名字）。它们持锁时入库变慢是预期的，
+# 已知会长时间持锁的清理/导入类操作（db 侧登记的名字）。它们持锁时入库变慢是预期的，
 # 杀掉进程只会丢掉队列里的日志，没有自愈价值——所以放宽到 _WRITE_STALL_HARD_SECONDS 才认死。
-_KNOWN_LONG_HOLDERS = ('prune', 'backfill')
+_KNOWN_LONG_HOLDERS = ('prune', 'backfill', 'import')
 _WRITE_STALL_HARD_SECONDS = 900
 _GUARD_STATE = {'warned_for': 0.0}
 

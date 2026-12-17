@@ -120,9 +120,11 @@ def extract_domain(s):
 
 # ---------- 单条接口调用 ----------
 def _resolve_one(domain):
-    """调用接口1解析单个域名/IP，返回 (site_name, geo_tag, ok)。
-    ok=True 表示接口正常响应（status=1 有值、status 0/2/-1 为空值，均写缓存）；
-    ok=False 表示超时/异常（不写缓存，下次日志命中可重试，避免空值占位 24h 无法更新）。"""
+    """调用接口1解析单个域名/IP，返回 (site_name, geo_tag, ok, final)。
+    ok=True 表示接口正常响应；ok=False 表示超时/异常（不写缓存，下次可重试）。
+    final=True 表示终态（status=1 有值 / -1 死链），缓存 24h；
+    final=False 表示仍在排队（status=0 待清洗 / 2 ICP 队列），只缓存 10 分钟——
+    site-name-service 夜间才清洗，白天排队的域名解析好后要能尽快刷新，而不是空值占位 24h。"""
     global _conn_errors, _breaker_until
     url = f"{_base()}/api/v1/resolve?domain={urllib.parse.quote(domain)}"
     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {_token()}'})
@@ -131,16 +133,17 @@ def _resolve_one(domain):
             data = json.loads(resp.read().decode('utf-8', errors='replace'))
         with _lock:
             _conn_errors = 0  # 成功：重置连续超时计数
-        if data.get('status') == 1:
-            return data.get('site_name') or '', data.get('geo_tag') or '', True
-        return '', '', True  # status 0/2/-1 正常响应视为空值，仍写缓存
+        status = data.get('status')
+        if status == 1:
+            return data.get('site_name') or '', data.get('geo_tag') or '', True, True
+        return '', '', True, status == -1
     except Exception:
         with _lock:
             _conn_errors += 1
             if _conn_errors > BREAKER_THRESHOLD:
                 _breaker_until = time.time() + BREAKER_SECONDS
                 print(f"[resolver] 连续超时超过 {BREAKER_THRESHOLD} 条，熔断停止查询 {BREAKER_SECONDS//60} 分钟")
-        return '', '', False  # 超时/异常：不写缓存
+        return '', '', False, False  # 超时/异常：不写缓存
 
 
 # 模块级线程池：原实现每批 _pending 都新建一个 ThreadPoolExecutor，高峰时反复创建/销毁
@@ -173,17 +176,18 @@ def _run_batch(todo):
     pool = _get_pool()
 
     def work(d):
-        sn, gt, ok = _resolve_one(d)
+        sn, gt, ok, final = _resolve_one(d)
         if not ok:
-            return  # 超时/异常：不写缓存，避免空值占位 24h 无法更新
+            return  # 超时/异常：不写缓存，避免空值占位无法更新
+        ttl_seconds = 24 * 3600 if final else 600  # 终态 24h；排队态 10 分钟后重试
         try:
             with _cache_write_lock:
-                db.cache_put(d, sn, gt)
+                db.cache_put(d, sn, gt, ttl_hours=ttl_seconds / 3600.0)
         except Exception as e:
             print('[resolver] 写缓存失败:', d, e)
             return
         with _mem_lock:
-            _mem[d] = time.time() + _MEM_TTL
+            _mem[d] = time.time() + ttl_seconds
 
     list(pool.map(work, todo))
 

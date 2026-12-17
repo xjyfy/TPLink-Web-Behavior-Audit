@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import config
 
-# 全局写锁：同进程内所有写操作（insert_log/cache_put/prune 等）串行执行，
+# 全局写锁：同进程内所有写操作（insert_many/cache_put/prune 等）串行执行，
 # 消除 SQLite WAL 下多写者并发导致的 "database is locked"。
 _WRITE_LOCK = threading.Lock()
 
@@ -592,90 +592,6 @@ def _is_locked(e):
     return isinstance(e, sqlite3.OperationalError) and 'locked' in str(e).lower()
 
 
-def insert_log(rec, retries=4):
-    """rec: dict with normalized fields + ts + device_name/ip/module/level/raw。
-
-    写锁冲突（其它连接/进程正在写、回填、checkpoint）时用短等待反复重试，
-    而不是长时间阻塞或直接丢日志。
-    """
-    last = None
-    for attempt in range(retries):
-        with _WRITE_LOCK:
-            c = _conn()
-            try:
-                c.execute("PRAGMA busy_timeout=3000")  # 短等待，快速失败后由上层重试
-                t0 = time.time()
-                if _is_sys_rec(rec):
-                    c.execute(_SYS_INSERT, _sys_rec(rec))
-                else:
-                    c.execute(_LOG_INSERT, rec)
-                    _agg_insert(c, rec)
-                t1 = time.time()
-                c.commit()
-                t2 = time.time()
-                if (t2 - t0) > _PERF_SLOW_SECONDS:
-                    _perf_log('insert_log exec=%.2fs commit=%.2fs total=%.2fs wal=%.1fMB'
-                              % (t1 - t0, t2 - t1, t2 - t0, _wal_size() / 1048576.0))
-                return
-            except sqlite3.OperationalError as e:
-                try:
-                    c.rollback()
-                except Exception:
-                    pass
-                if not _is_locked(e) or attempt == retries - 1:
-                    raise
-                last = e
-            finally:
-                c.close()
-        time.sleep(0.5 * (2 ** attempt))
-    if last:
-        raise last
-
-
-def _agg_insert(c, rec):
-    """单条日志增量维护全部 hourly 预聚合表 + min10 预聚合表。"""
-    hour = rec.get('ts')[:13] if rec.get('ts') else None
-    if not hour:
-        return
-    c.execute("INSERT INTO hourly_total(hour,total) VALUES(?,1) "
-              "ON CONFLICT(hour) DO UPDATE SET total=total+1", (hour,))
-    if rec.get('host_ip'):
-        c.execute("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) VALUES(?,?)", (hour, rec.get('host_ip')))
-    # 10 分钟桶增量
-    m10 = _min10_key(rec.get('ts'))
-    if m10:
-        c.execute("INSERT INTO min10_total(min10,total) VALUES(?,1) "
-                  "ON CONFLICT(min10) DO UPDATE SET total=total+1", (m10,))
-        if rec.get('host_ip'):
-            c.execute("INSERT OR IGNORE INTO min10_hosts(min10,host_ip) VALUES(?,?)", (m10, rec.get('host_ip')))
-    et = rec.get('event_type')
-    if et == 'app' and rec.get('app_name'):
-        c.execute("INSERT INTO hourly_app(hour,app_category,app_name,n) VALUES(?,?,?,1) "
-                  "ON CONFLICT(hour,app_category,app_name) DO UPDATE SET n=n+1",
-                  (hour, rec.get('app_category') or '', rec.get('app_name')))
-        if rec.get('host_ip') and rec.get('app_category'):
-            c.execute("INSERT INTO hourly_host_cat(hour,host_ip,app_category,n) VALUES(?,?,?,1) "
-                      "ON CONFLICT(hour,host_ip,app_category) DO UPDATE SET n=n+1",
-                      (hour, rec.get('host_ip'), rec.get('app_category')))
-    if et in ('web', 'url') and rec.get('domain'):
-        c.execute("INSERT INTO hourly_domain(hour,domain,n) VALUES(?,?,1) "
-                  "ON CONFLICT(hour,domain) DO UPDATE SET n=n+1", (hour, rec.get('domain')))
-    cat = rec.get('app_category')
-    if cat:
-        c.execute("INSERT INTO app_categories(name,n,first_seen,last_seen) VALUES(?,1,?,?) "
-                  "ON CONFLICT(name) DO UPDATE SET n=n+1, last_seen=excluded.last_seen",
-                  (cat, rec.get('ts'), rec.get('ts')))
-    if rec.get('device_ip'):
-        c.execute("INSERT INTO hourly_device(hour,device_ip,device_name,n,last_ts) VALUES(?,?,?,1,?) "
-                  "ON CONFLICT(hour,device_ip) DO UPDATE SET n=n+1, device_name=excluded.device_name, last_ts=excluded.last_ts",
-                  (hour, rec.get('device_ip'), rec.get('device_name') or '', rec.get('ts')))
-    # 终端最后在线时间：由日志活动维护（不再依赖 DHCP 上报）。
-    # 仅更新 hosts 里已存在的 IP（UPDATE 无匹配即空操作），且只前进不后退。
-    if rec.get('host_ip') and rec.get('ts'):
-        c.execute("UPDATE hosts SET last_seen=? WHERE ip=? AND (last_seen IS NULL OR last_seen < ?)",
-                  (rec.get('ts'), rec.get('host_ip'), rec.get('ts')))
-
-
 def insert_many(rows, retries=4):
     """按 module 分流：行为/上网行为进 logs（并维护汇总表），其余进 sys_logs。
     设备日志量很小，通常 sys_rows 为空，几乎不增加写开销。
@@ -965,13 +881,22 @@ def migrate_sys_logs_if_needed(days=None):
 
 
 def summary():
-    c = _conn()
+    """总览统计：全部读预聚合表（O(小时数)），不再对 logs 大表做任何 COUNT。
+
+    旧实现里 `SELECT COUNT(*) FROM logs` 是 22GB 全表扫描（12-18 凌晨慢写的触发源），
+    `ts LIKE '前缀%'` 也改为显式范围谓词，保证稳定走索引。
+    口径说明：domains_today 统计 web+url 两类去重域名（hourly_domain 的入库口径）。
+    """
+    c = _ro_conn()
     today = datetime.now().strftime('%Y-%m-%d')
-    total_today = c.execute("SELECT COUNT(*) n FROM logs WHERE ts LIKE ?", (today + '%',)).fetchone()['n']
-    hosts_today = c.execute("SELECT COUNT(DISTINCT host_ip) n FROM logs WHERE ts LIKE ? AND host_ip IS NOT NULL", (today + '%',)).fetchone()['n']
-    domains_today = c.execute("SELECT COUNT(DISTINCT domain) n FROM logs WHERE ts LIKE ? AND event_type='web'", (today + '%',)).fetchone()['n']
-    total_all = c.execute("SELECT COUNT(*) n FROM logs").fetchone()['n']
-    c.close()
+    lo, hi = today + ' 00', today + ' 23'
+    total_today = c.execute("SELECT COALESCE(SUM(total),0) n FROM hourly_total "
+                            "WHERE hour>=? AND hour<=?", (lo, hi)).fetchone()['n']
+    hosts_today = c.execute("SELECT COUNT(DISTINCT host_ip) n FROM hourly_hosts "
+                            "WHERE hour>=? AND hour<=? AND host_ip IS NOT NULL", (lo, hi)).fetchone()['n']
+    domains_today = c.execute("SELECT COUNT(DISTINCT domain) n FROM hourly_domain "
+                              "WHERE hour>=? AND hour<=?", (lo, hi)).fetchone()['n']
+    total_all = c.execute("SELECT COALESCE(SUM(total),0) n FROM hourly_total").fetchone()['n']
     return {'total_today': total_today, 'hosts_today': hosts_today,
             'domains_today': domains_today, 'total_all': total_all}
 
@@ -1080,12 +1005,6 @@ def _recalc_hour_stmts(hour):
     ]
 
 
-def _recalc_hour(c, hour):
-    """从事务连接 c 从 logs 重算某小时的 total / 去重 host / app / domain / device（清理/回填后保持一致）。"""
-    for sql, args in _recalc_hour_stmts(hour):
-        c.execute(sql, args)
-
-
 def _recalc_min10_stmts(min10):
     """返回"重算某 10 分钟桶"的全部语句，每条可单独执行。"""
     lo = min10 + ':00'
@@ -1101,12 +1020,6 @@ def _recalc_min10_stmts(min10):
          "WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL AND host_ip!='' GROUP BY host_ip",
          (min10, lo, hi)),
     ]
-
-
-def _recalc_min10(c, min10):
-    """从事务连接 c 从 logs 重算某 10 分钟桶的 total / 去重 host（清理后保持一致）。"""
-    for sql, args in _recalc_min10_stmts(min10):
-        c.execute(sql, args)
 
 
 def _backfill_one_hour(hour_dt):
@@ -1500,40 +1413,44 @@ def export_rows(start=None, end=None):
 
 
 def delete_range(start, end):
+    """按时间段删除日志并同步汇总表。
+
+    与 prune 同款机制：rowid 子查询分批删（本机 SQLite 标准版不支持 DELETE ... LIMIT，
+    旧写法直接语法报错），每批独立短事务并登记 'prune' 持锁者；
+    汇总重算逐条短事务，绝不把整个区间的重算圈进一个长事务独占写锁。
+    """
     total = 0
-    with _wlock('prune'):
-        # 分批删除大表，避免单个大事务长时间持锁导致 syslog 入库 database is locked
-        while True:
+    while True:
+        with _wlock('prune'):
             c = _conn()
             try:
-                cur = c.execute("DELETE FROM logs WHERE ts >= ? AND ts <= ? LIMIT 20000", (start, end))
+                cur = c.execute(
+                    "DELETE FROM logs WHERE rowid IN "
+                    "(SELECT rowid FROM logs INDEXED BY idx_ts "
+                    "WHERE ts >= ? AND ts <= ? ORDER BY ts LIMIT ?)",
+                    (start, end, _PRUNE_BATCH))
                 n = cur.rowcount
                 c.commit()
             finally:
                 c.close()
-            total += n
-            if n < 20000:
-                break
-        # 同步 hourly 汇总表：删除受影响小时并重算（保证与 logs 一致）
-        c = _conn()
-        try:
-            # 设备管理日志表同步删除该区间
-            c.execute("DELETE FROM sys_logs WHERE ts >= ? AND ts <= ?", (start, end))
-            s_h, e_h = start[:13], end[:13]
-            cur_h = s_h
-            while cur_h <= e_h:
-                _recalc_hour(c, cur_h)
-                cur_h = (datetime.strptime(cur_h, '%Y-%m-%d %H') + timedelta(hours=1)).strftime('%Y-%m-%d %H')
-            # 同步 min10 汇总表：重算受影响 10 分钟桶
-            s_m10 = _min10_key(start)
-            e_m10 = _min10_key(end)
-            cur_m = s_m10
-            while cur_m <= e_m10:
-                _recalc_min10(c, cur_m)
-                cur_m = (datetime.strptime(cur_m, '%Y-%m-%d %H:%M') + timedelta(minutes=10)).strftime('%Y-%m-%d %H:%M')
-            c.commit()
-        finally:
-            c.close()
+        total += n
+        if n < _PRUNE_BATCH:
+            break
+        time.sleep(0.2)
+    _run_short_stmt("DELETE FROM sys_logs WHERE ts >= ? AND ts <= ?", (start, end))
+    # 受影响小时桶逐个重算（每条语句独立短事务，批间让入库插队）
+    cur_h, e_h = start[:13], end[:13]
+    while cur_h <= e_h:
+        for sql, args in _recalc_hour_stmts(cur_h):
+            _run_short_stmt(sql, args)
+        cur_h = (datetime.strptime(cur_h, '%Y-%m-%d %H') + timedelta(hours=1)).strftime('%Y-%m-%d %H')
+    # 受影响 10 分钟桶逐个重算
+    cur_m, e_m = _min10_key(start), _min10_key(end)
+    while cur_m and e_m and cur_m <= e_m:
+        for sql, args in _recalc_min10_stmts(cur_m):
+            _run_short_stmt(sql, args)
+        cur_m = (datetime.strptime(cur_m, '%Y-%m-%d %H:%M') + timedelta(minutes=10)).strftime('%Y-%m-%d %H:%M')
+    wal_truncate_if_large()
     return total
 
 
@@ -1657,27 +1574,6 @@ def _resolve_hostname(ip):
         return name
     except Exception:
         return ''
-
-
-def list_hosts(keyword=None):
-    w, p = "", []
-    if keyword:
-        w = "WHERE mac LIKE ? OR ip LIKE ? OR note LIKE ?"
-        k = '%' + keyword + '%'
-        p = [k, k, k]
-    c = _conn()
-    rows = c.execute(f"SELECT * FROM hosts {w} ORDER BY last_seen DESC", p).fetchall()
-    cutoff = (datetime.now() - timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
-    out = []
-    for r in rows:
-        d = dict(r)
-        online = c.execute(
-            "SELECT 1 FROM logs WHERE host_ip=? AND ts>=? LIMIT 1",
-            (d.get('ip'), cutoff)).fetchone()
-        d['online'] = bool(online)
-        out.append(d)
-    c.close()
-    return out
 
 
 def set_host_note(mac, note):
@@ -1875,7 +1771,8 @@ def import_host_rows(rows):
     返回 (ok, imported, skipped, err)。"""
     if not rows:
         return False, 0, 0, '文件为空或没有有效数据'
-    with _WRITE_LOCK:
+    # 登记 'import' 持锁者：大导入是合法长持锁，卡死守卫据此不误杀进程
+    with _wlock('import'):
         c = _conn()
         imported = skipped = 0
         try:
