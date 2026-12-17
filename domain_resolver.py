@@ -20,7 +20,8 @@ import config
 import db
 
 DEFAULT_BASE_URL = 'http://127.0.0.1:888'
-DEFAULT_TOKEN = '***REVOKED-TOKEN-REMOVED***'
+# token 只存 settings 表（dns_token），绝不写进代码/仓库——旧默认值曾随 public 仓库泄露，已吊销
+DEFAULT_TOKEN = ''
 TIMEOUT = 2
 BREAKER_THRESHOLD = 100   # 连续超时条数阈值
 BREAKER_SECONDS = 1800    # 熔断时长（半小时）

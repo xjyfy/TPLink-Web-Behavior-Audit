@@ -16,16 +16,20 @@ import db
 
 START_TIME = time.time()
 
-# 图标抓取代理（局域网 HTTP 代理，用于访问外网 CDN）
-ICON_PROXY = 'http://192.168.x.x:8118'
-
+# 图标抓取代理：存 settings 表（icon_proxy），内网地址不入代码/仓库；为空则直连
 def _icon_urlopen(url, timeout=5):
     """通过代理或直连打开 URL。"""
     import urllib.request
-    proxy_handler = urllib.request.ProxyHandler({'http': ICON_PROXY, 'https': ICON_PROXY})
-    opener = urllib.request.build_opener(proxy_handler)
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    return opener.open(req, timeout=timeout)
+    proxy = ''
+    try:
+        proxy = db.get_setting('icon_proxy', '') or ''
+    except Exception:
+        pass
+    handler = (urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
+               if proxy else urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(handler)
+    return opener.open(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}),
+                       timeout=timeout)
 import parser
 import syslogd
 import domain_resolver
