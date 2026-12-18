@@ -70,6 +70,7 @@ def _agg_insert_many(c, rows):
     """批量增量维护全部 hourly 预聚合表 + min10 预聚合表。"""
     total_map = {}
     host_set = set()
+    host_n_map = {}
     host_last_map = {}
     m10_total_map = {}
     m10_host_set = set()
@@ -86,6 +87,8 @@ def _agg_insert_many(c, rows):
         total_map[hour] = total_map.get(hour, 0) + 1
         if r.get('host_ip'):
             host_set.add((hour, r.get('host_ip')))
+            hk = (hour, r.get('host_ip'))
+            host_n_map[hk] = host_n_map.get(hk, 0) + 1
             hp = r.get('host_ip'); tsv = ts or ''
             if tsv > host_last_map.get(hp, ''):
                 host_last_map[hp] = tsv
@@ -128,6 +131,10 @@ def _agg_insert_many(c, rows):
                       [(h, n, n) for h, n in total_map.items()])
     if host_set:
         c.executemany("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) VALUES(?,?)", list(host_set))
+    if host_n_map:
+        c.executemany("INSERT INTO hourly_host(hour,host_ip,n) VALUES(?,?,?) "
+                      "ON CONFLICT(hour,host_ip) DO UPDATE SET n=n+?",
+                      [(h, ip, n, n) for (h, ip), n in host_n_map.items()])
     if m10_total_map:
         c.executemany("INSERT INTO min10_total(min10,total) VALUES(?,?) "
                       "ON CONFLICT(min10) DO UPDATE SET total=total+?",

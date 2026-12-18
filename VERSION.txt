@@ -29,6 +29,22 @@ Release: 2026-12-18
 - 判据：stall.log 零新增、drop 无、WAL 稳定 MB 级、prune 1.3–6.0s、
   /api/clear 合成数据双表删除+聚合重算全通过。
 
+## C 阶段（数据层瘦身 + 问题6清理）
+- 删 logs 4 个冗余单列索引（idx_event/idx_domain/idx_appcat/idx_appname），
+  schema.py 留幂等 DROP；EQP 复查 count/分页/类别统计回 idx_ts，无需新 hint。
+  22GB 库 DROP 合计约 31 分钟，期间 spool 缓冲 23MB 自动追平零丢失。
+- 新表 hourly_host(hour,host_ip,n)：入库增量 UPSERT + 独立水位逐小时回填
+  （hourly_host_bf_upto，崩溃续跑），近 24 完整小时优先抢跑（白天高峰让路
+  机制下保证看板当天窗口尽快准确）+ prune/重算同步；top_hosts 改读该表，
+  2 小时窗口 5.46s → 0.007s，与直查逐位一致。
+- 导出改流式：iter_query_logs_all/iter_export_rows（专用 ro 连接 fetchmany 2000，
+  上限 100 万行），两条 CSV 路由改流式 Response，告别全量 fetchall。
+- 问题6：capture.py/pair_compare.py 等 8 个一次性工具/旧归档送回收站。
+- 补建 AGENTS.md（≤100 行契约）+ pre-commit hook（agent-scripts 模板）；
+  config.APP_VERSION 由 v3.2 补正 v3.3（B 阶段遗漏）。
+- 判据：stall 零新增、首轮 prune 23.7s（与回填争锁，<900s）、WAL 归零、
+  流式导出 2655 行与 count 一致。详见 docs/架构与运维_v3.3_2026-12-18.md 第六节。
+
 # v3.2-hotfix2（2026-12-18）：WAL 到 GB 级 + prune 持锁误杀 + 任务 72 小时超时
 
 ## 1. 背景：hotfix1 扛住了高峰，但 12-18 凌晨暴露两个新问题

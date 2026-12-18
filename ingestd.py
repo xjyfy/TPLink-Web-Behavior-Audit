@@ -226,6 +226,12 @@ def _prune_loop():
         time.sleep(3600)
 
 
+def _backfill_chain():
+    """启动回填：先补常规 hourly/min10 缺口，再一次性回填 hourly_host 新表（v3.3-C）。"""
+    db.backfill_hourly(should_pause=is_busy)
+    db.backfill_hourly_host(should_pause=is_busy)
+
+
 if __name__ == '__main__':
     db.init_db()
     db.start_checkpoint_thread()
@@ -235,8 +241,7 @@ if __name__ == '__main__':
             print(f"[migrate] 已把 {n} 条设备系统日志迁入 sys_logs")
     except Exception as e:
         print('[migrate] 迁移失败（服务继续启动，下次启动会重试）:', e)
-    threading.Thread(target=db.backfill_hourly, kwargs={'should_pause': is_busy},
-                     daemon=True).start()
+    threading.Thread(target=_backfill_chain, daemon=True).start()
     threading.Thread(target=_settings_watch, daemon=True).start()
     threading.Thread(target=_disabled_watch, daemon=True).start()
     threading.Thread(target=_excluded_watch, daemon=True).start()

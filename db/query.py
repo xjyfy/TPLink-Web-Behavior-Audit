@@ -61,17 +61,38 @@ def query_logs(start=None, end=None, host_ip=None, event_type=None,
     return total, [dict(r) for r in rows]
 
 
-def query_logs_all(start=None, end=None, host_ip=None, event_type=None,
-                   app_category=None, app_name=None, keyword=None):
-    """返回满足查询条件的所有日志（不分页，供日志查询导出 CSV）。"""
+# 导出行数硬上限：防止无条件全量导出把整机拖死（流式下内存安全，但磁盘/带宽仍要设限）
+EXPORT_MAX_ROWS = 1_000_000
+
+
+def _iter_logs(sql, params, max_rows=EXPORT_MAX_ROWS):
+    """专用只读连接 + fetchmany 逐批 yield dict，供流式导出。
+    生成器关闭（客户端断开/异常）时 finally 保证连接释放。"""
+    c = sqlite3.connect('file:%s?mode=ro' % config.DB_PATH.replace('\\', '/'),
+                        uri=True, timeout=30)
+    c.row_factory = sqlite3.Row
+    try:
+        cur = c.execute(sql, params)
+        sent = 0
+        while sent < max_rows:
+            batch = cur.fetchmany(min(2000, max_rows - sent))
+            if not batch:
+                break
+            for r in batch:
+                yield dict(r)
+            sent += len(batch)
+    finally:
+        c.close()
+
+
+def iter_query_logs_all(start=None, end=None, host_ip=None, event_type=None,
+                        app_category=None, app_name=None, keyword=None):
+    """流式返回满足查询条件的所有日志（供日志查询导出 CSV，替代全量 fetchall）。"""
     w, params = _build_logs_where(start, end, host_ip, event_type,
                                   app_category, app_name, keyword)
-    c = _conn()
-    rows = c.execute(f"""SELECT ts, device_name, module, level, host_ip, event_type,
+    return _iter_logs(f"""SELECT ts, device_name, module, level, host_ip, event_type,
         web_group, domain, url, app_category, app_name, raw
-        FROM logs {w} ORDER BY id ASC""", params).fetchall()
-    c.close()
-    return [dict(r) for r in rows]
+        FROM logs {w} ORDER BY id ASC""", params)
 
 
 # ---------- 设备管理日志（设备系统日志） ----------
@@ -183,10 +204,13 @@ def online_trend(hours=24):
 
 
 def top_hosts(limit=10, start=None, end=None):
-    w, p = _range_where(start, end)
+    """终端 TOP 排行：读 hourly_host 预聚合表（v3.3-C），不再直查 logs 大表。
+    窗口按整点对齐，与 top_domains/娱乐排行同口径。"""
+    w, p = _hour_where(start, end)
     c = _conn()
-    rows = c.execute(f"""SELECT host_ip k, COUNT(*) n FROM logs
-        {_cond(w, "host_ip IS NOT NULL")} GROUP BY host_ip ORDER BY n DESC LIMIT ?""", p + [limit]).fetchall()
+    rows = c.execute(f"""SELECT host_ip k, SUM(n) n FROM hourly_host
+        {_cond(w, "host_ip IS NOT NULL AND host_ip != ''")}
+        GROUP BY host_ip ORDER BY n DESC LIMIT ?""", p + [limit]).fetchall()
     c.close()
     return [dict(r) for r in rows]
 
@@ -357,15 +381,13 @@ def host_entertainment_apps(host_ip, start=None, end=None):
     return [dict(r) for r in rows]
 
 
-def export_rows(start=None, end=None):
+def iter_export_rows(start=None, end=None):
+    """流式返回时间段内全部日志（供"导出与清理"页 CSV，替代全量 fetchall）。"""
     where, params = [], []
     if start:
         where.append("ts >= ?"); params.append(start)
     if end:
         where.append("ts <= ?"); params.append(end)
     w = ("WHERE " + " AND ".join(where)) if where else ""
-    c = _conn()
-    rows = c.execute(f"""SELECT ts,device_name,module,level,host_ip,event_type,
-        web_group,domain,url,app_category,app_name,raw FROM logs {w} ORDER BY id ASC""", params).fetchall()
-    c.close()
-    return [dict(r) for r in rows]
+    return _iter_logs(f"""SELECT ts,device_name,module,level,host_ip,event_type,
+        web_group,domain,url,app_category,app_name,raw FROM logs {w} ORDER BY id ASC""", params)

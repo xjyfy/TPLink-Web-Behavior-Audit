@@ -25,10 +25,12 @@ CREATE TABLE IF NOT EXISTS logs (
 );
 CREATE INDEX IF NOT EXISTS idx_ts ON logs(ts);
 CREATE INDEX IF NOT EXISTS idx_host ON logs(host_ip);
-CREATE INDEX IF NOT EXISTS idx_event ON logs(event_type);
-CREATE INDEX IF NOT EXISTS idx_domain ON logs(domain);
-CREATE INDEX IF NOT EXISTS idx_appcat ON logs(app_category);
-CREATE INDEX IF NOT EXISTS idx_appname ON logs(app_name);
+-- v3.3-C：删除 4 个冗余单列索引（与复合索引高度重复，入库写放大 + 优化器误选源头）。
+-- DROP IF EXISTS 幂等：新库无操作，老库初始化时一次性清理。
+DROP INDEX IF EXISTS idx_event;
+DROP INDEX IF EXISTS idx_domain;
+DROP INDEX IF EXISTS idx_appcat;
+DROP INDEX IF EXISTS idx_appname;
 -- 复合索引：时间过滤 + 聚合列（覆盖最常见的查询模式）
 CREATE INDEX IF NOT EXISTS idx_ts_domain ON logs(ts, domain);
 CREATE INDEX IF NOT EXISTS idx_ts_appname ON logs(ts, app_name);
@@ -113,6 +115,15 @@ CREATE TABLE IF NOT EXISTS hourly_hosts (
   PRIMARY KEY (hour, host_ip)
 );
 CREATE INDEX IF NOT EXISTS idx_hh_hour ON hourly_hosts(hour);
+-- hourly_host: 每小时各终端(host_ip)的日志条数（供终端 TOP 排行，v3.3-C 新增）。
+-- 与 hourly_hosts（去重存在性，供在线判定）分工不同，互不影响。
+CREATE TABLE IF NOT EXISTS hourly_host (
+  hour TEXT NOT NULL,
+  host_ip TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (hour, host_ip)
+);
+CREATE INDEX IF NOT EXISTS idx_hhost_hour ON hourly_host(hour);
 -- 每10分钟预聚合表：供趋势图按10分钟一个点显示（避免扫描 logs 大表）。
 -- min10_total: 每10分钟日志总数；min10_hosts: 每10分钟出现的去重 host_ip。
 -- 桶键格式 'YYYY-MM-DD HH:MM'（分钟为10的倍数）。

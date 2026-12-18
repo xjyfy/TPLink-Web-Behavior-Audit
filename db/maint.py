@@ -88,6 +88,11 @@ def _recalc_hour_stmts(hour):
         ("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) "
          "SELECT ?, host_ip FROM logs INDEXED BY idx_ts "
          "WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL GROUP BY host_ip", (hour, lo, hi)),
+        ("DELETE FROM hourly_host WHERE hour=?", (hour,)),
+        ("INSERT INTO hourly_host(hour,host_ip,n) "
+         "SELECT ?, host_ip, COUNT(*) FROM logs INDEXED BY idx_ts "
+         "WHERE ts>=? AND ts<=? AND host_ip IS NOT NULL AND host_ip!='' GROUP BY host_ip",
+         (hour, lo, hi)),
         ("DELETE FROM hourly_app WHERE hour=?", (hour,)),
         ("INSERT INTO hourly_app(hour,app_category,app_name,n) "
          "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs INDEXED BY idx_ts "
@@ -146,6 +151,11 @@ def _backfill_one_hour(hour_dt):
          (hour_key, lo, hi)),
         ("INSERT OR IGNORE INTO hourly_hosts(hour,host_ip) SELECT ?, host_ip FROM logs "
          "WHERE host_ip IS NOT NULL AND host_ip != '' AND " + rng,
+         (hour_key, lo, hi)),
+        ("INSERT INTO hourly_host(hour,host_ip,n) "
+         "SELECT ?, host_ip, COUNT(*) FROM logs INDEXED BY idx_ts "
+         "WHERE host_ip IS NOT NULL AND host_ip != '' AND " + rng + " GROUP BY host_ip "
+         "ON CONFLICT(hour,host_ip) DO UPDATE SET n=excluded.n",
          (hour_key, lo, hi)),
         ("INSERT INTO hourly_app(hour,app_category,app_name,n) "
          "SELECT ?, COALESCE(app_category,''), app_name, COUNT(*) FROM logs INDEXED BY idx_ts "
@@ -276,6 +286,94 @@ def backfill_hourly(hours=72, sleep_between=1.0, should_pause=None, pause_max=60
           % (start.strftime('%Y-%m-%d %H'), done, skipped))
 
 
+def _bf_hourly_host_one(h, advance_mark):
+    """回填 hourly_host 单小时（UPSERT 幂等）。advance_mark=True 时推进水位。"""
+    hour_key = h.strftime('%Y-%m-%d %H')
+    lo = h.strftime('%Y-%m-%d %H:00:00')
+    hi = (h + timedelta(hours=1)).strftime('%Y-%m-%d %H:00:00')
+    try:
+        with _wlock('backfill'):
+            c = _conn()
+            try:
+                c.execute("INSERT INTO hourly_host(hour,host_ip,n) "
+                          "SELECT ?, host_ip, COUNT(*) FROM logs INDEXED BY idx_ts "
+                          "WHERE ts>=? AND ts<? AND host_ip IS NOT NULL AND host_ip!='' "
+                          "GROUP BY host_ip "
+                          "ON CONFLICT(hour,host_ip) DO UPDATE SET n=excluded.n",
+                          (hour_key, lo, hi))
+                c.commit()
+            finally:
+                c.close()
+        if advance_mark:
+            set_setting('hourly_host_bf_upto', hour_key)
+        return True
+    except Exception as e:
+        print('[hourly-host-backfill] %s FAIL: %s' % (hour_key, e))
+        return False
+
+
+def backfill_hourly_host(should_pause=None, pause_max=60):
+    """一次性回填 hourly_host（v3.3-C 新表）：覆盖整个保留期，逐小时短事务。
+
+    独立水位 hourly_host_bf_upto（与 agg_backfilled_upto 互不影响）：
+    每回填完一小时推进一次，崩溃/重启从水位续跑；跑完即幂等跳过。
+    之后的小时由入库路径增量维护，无需再回填。
+
+    近 24 个完整小时优先抢跑（短让路 5s）：白天高峰 is_busy 几乎恒真，
+    只按水位正向爬会让看板当天窗口缺数小时；抢跑用 UPSERT 幂等，
+    不推进水位，正向循环随后仍会完整覆盖。当前小时归入库增量维护。
+    """
+    try:
+        days = int(get_setting('keep_days', config.KEEP_DAYS))
+    except Exception:
+        days = config.KEEP_DAYS
+    now_hour = datetime.now().replace(minute=0, second=0, microsecond=0)
+    floor = now_hour - timedelta(hours=24 * days)
+    mark = str(get_setting('hourly_host_bf_upto', '') or '').strip()
+    if mark:
+        try:
+            start = datetime.strptime(mark, '%Y-%m-%d %H') + timedelta(hours=1)
+        except Exception:
+            start = floor
+    else:
+        start = floor
+    rh = max(floor, now_hour - timedelta(hours=24))
+    while rh < now_hour:
+        waited = 0.0
+        while should_pause is not None and waited < 5:
+            try:
+                if not should_pause():
+                    break
+            except Exception:
+                break
+            time.sleep(0.5)
+            waited += 0.5
+        _bf_hourly_host_one(rh, advance_mark=False)
+        rh += timedelta(hours=1)
+    if start > now_hour:
+        return
+    h = start
+    done = 0
+    while h <= now_hour:
+        if should_pause is not None:
+            waited = 0.0
+            while waited < pause_max:
+                try:
+                    if not should_pause():
+                        break
+                except Exception:
+                    break
+                time.sleep(0.5)
+                waited += 0.5
+        if not _bf_hourly_host_one(h, advance_mark=True):
+            print('[hourly-host-backfill] 中止（已回填 %d 小时）' % done)
+            return
+        done += 1
+        time.sleep(0.15)
+        h += timedelta(hours=1)
+    print('[hourly-host-backfill] 完成：起点 %s，回填 %d 小时' % (start.strftime('%Y-%m-%d %H'), done))
+
+
 def delete_range(start, end):
     """按时间段删除日志并同步汇总表。
 
@@ -376,6 +474,7 @@ def prune(days, max_rows=100000):
         ("DELETE FROM sys_logs WHERE ts < ?", (cutoff,)),
         ("DELETE FROM hourly_total WHERE hour < ?", (cutoff_hour,)),
         ("DELETE FROM hourly_hosts WHERE hour < ?", (cutoff_hour,)),
+        ("DELETE FROM hourly_host WHERE hour < ?", (cutoff_hour,)),
         ("DELETE FROM hourly_host_cat WHERE hour < ?", (cutoff_hour,)),
         ("DELETE FROM min10_total WHERE min10 < ?", (cutoff_m10,)),
         ("DELETE FROM min10_hosts WHERE min10 < ?", (cutoff_m10,)),

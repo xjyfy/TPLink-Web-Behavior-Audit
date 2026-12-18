@@ -60,25 +60,38 @@ def api_system_log_modules():
 
 
 # ---------- 导出 / 清空 ----------
+_CSV_HEADER = ['时间', '设备', '模块', '等级', '终端IP', '事件类型',
+               '网站分组', '域名', '网址', '应用类别', '应用名', '原始日志']
+_CSV_COLS = ['ts', 'device_name', 'module', 'level', 'host_ip', 'event_type',
+             'web_group', 'domain', 'url', 'app_category', 'app_name', 'raw']
+
+
+def _stream_csv(row_iter, filename_prefix):
+    """流式 CSV 响应：逐批从库里取、逐行 yield，内存占用恒定（v3.3-C，P4）。
+    行数上限 db.EXPORT_MAX_ROWS，防止无条件全量导出拖死整机。"""
+    def gen():
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        buf.write('\ufeff')  # BOM for Excel
+        w.writerow(_CSV_HEADER)
+        yield buf.getvalue()
+        buf.seek(0); buf.truncate(0)
+        for r in row_iter:
+            w.writerow([r.get(k) for k in _CSV_COLS])
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
+    return Response(gen(), mimetype='text/csv; charset=utf-8',
+                    headers={'Content-Disposition':
+                             'attachment; filename=%s_%s.csv' %
+                             (filename_prefix, datetime.now().strftime('%Y%m%d_%H%M%S'))})
+
+
 @app.route('/api/export.csv')
 @login_required
 def api_export():
     start = request.args.get('start') or None
     end = request.args.get('end') or None
-    rows = db.export_rows(start, end)
-    buf = io.StringIO()
-    buf.write('\ufeff')  # BOM for Excel
-    w = csv.writer(buf)
-    w.writerow(['时间', '设备', '模块', '等级', '终端IP', '事件类型',
-                '网站分组', '域名', '网址', '应用类别', '应用名', '原始日志'])
-    for r in rows:
-        w.writerow([r['ts'], r['device_name'], r['module'], r['level'],
-                    r['host_ip'], r['event_type'], r['web_group'], r['domain'],
-                    r['url'], r['app_category'], r['app_name'], r['raw']])
-    return Response(buf.getvalue(), mimetype='text/csv; charset=utf-8',
-                    headers={'Content-Disposition':
-                             'attachment; filename=audit_%s.csv' %
-                             datetime.now().strftime('%Y%m%d_%H%M%S')})
+    return _stream_csv(db.iter_export_rows(start, end), 'audit')
 
 
 @app.route('/api/clear', methods=['POST'])
@@ -96,7 +109,7 @@ def api_clear():
 @app.route('/api/logs/export.csv')
 @login_required
 def api_logs_export():
-    """将当前日志查询结果导出为 CSV。"""
+    """将当前日志查询结果导出为 CSV（流式）。"""
     start = request.args.get('start') or None
     end = request.args.get('end') or None
     host_ip = request.args.get('host_ip') or None
@@ -104,21 +117,8 @@ def api_logs_export():
     app_category = request.args.get('app_category') or None
     app_name = request.args.get('app_name') or None
     keyword = request.args.get('keyword') or None
-    rows = db.query_logs_all(start, end, host_ip, event_type,
-                             app_category, app_name, keyword)
-    buf = io.StringIO()
-    buf.write('\ufeff')
-    w = csv.writer(buf)
-    w.writerow(['时间', '设备', '模块', '等级', '终端IP', '事件类型',
-                '网站分组', '域名', '网址', '应用类别', '应用名', '原始日志'])
-    for r in rows:
-        w.writerow([r['ts'], r['device_name'], r['module'], r['level'],
-                    r['host_ip'], r['event_type'], r['web_group'], r['domain'],
-                    r['url'], r['app_category'], r['app_name'], r['raw']])
-    return Response(buf.getvalue(), mimetype='text/csv; charset=utf-8',
-                    headers={'Content-Disposition':
-                             'attachment; filename=logs_%s.csv' %
-                             datetime.now().strftime('%Y%m%d_%H%M%S')})
+    return _stream_csv(db.iter_query_logs_all(start, end, host_ip, event_type,
+                                              app_category, app_name, keyword), 'logs')
 
 
 # ---------- 导入历史 CSV（TP-Link 导出格式） ----------
