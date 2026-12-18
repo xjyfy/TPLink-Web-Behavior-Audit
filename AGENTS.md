@@ -26,7 +26,7 @@
 | 统计 | hourly/min10 预聚合家族，入库增量维护 | 直查 logs 大表聚合（慢写根因） |
 | 索引 | 聚合 SQL 永久 `INDEXED BY idx_ts`；4 个冗余单列索引已删（v3.3-C） | ANALYZE 修误选（实测无效） |
 | WAL | commit 不做 checkpoint；独立线程 10s PASSIVE + prune 后 TRUNCATE | commit 内联 checkpoint |
-| 自启 | 唯一入口 `\SyslogWatchdog`（SYSTEM/PT0S）+ `tools/setup_autostart.ps1` | bat/vbs 多套启停（已退役） |
+| 自启 | 唯一入口 `\SyslogWatchdog`（SYSTEM/PT0S）+ tools/setup_autostart.ps1（本机独有，不入仓库） | bat/vbs 多套启停（已退役） |
 
 ## 4. 目录约定
 - 数据层 `db/` 包（schema/core/ingest/query/lookup/admin/maint），对外 `db.X` 不变。
@@ -63,7 +63,7 @@
 - `db/schema.py` DDL；`db/core.py` 连接/写锁/WAL；`db/ingest.py` 批量入库+聚合增量。
 - `db/query.py` 统计只读+流式导出；`db/lookup.py` 页面 lookup；`db/admin.py` 管理写+settings；`db/maint.py` 迁移/回填/删除/prune。
 - `parser.py` 报文解析；`metrics.py` 主机指标；`domain_resolver.py` 网站名解析（token 在 settings）。
-- `config.py` 本机配置（skip-worktree）；`tools/setup_autostart.ps1` 自启注册（gitignore）。
+- `config.py` 本机配置（skip-worktree）；自启注册脚本 tools/setup_autostart.ps1（gitignore，本机独有，不入仓库）。
 
 ## 8. 路由表
 | 任务类型 | 必读 | 禁止 |
