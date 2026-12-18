@@ -2,7 +2,7 @@
 """统计 API：总览/趋势/排行/类别/应用明细。"""
 import time
 
-from flask import jsonify
+from flask import jsonify, request
 
 import db
 from webctx import (app, login_required, ttl_cache, START_TIME,

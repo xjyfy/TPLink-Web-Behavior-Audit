@@ -37,6 +37,7 @@
 
 ## 5. 规范
 - 提交：中文信息，版本前缀（如 v3.3-C）；源码必须与文档同提交（hook 拦截）。
+- 路由/模块拆分验收：test_client + session_transaction 实跑全部端点，路由表对照不够。
 - 版本号：`VERSION.txt` 顶部追加段 + `修改记录.md` 顶部摘要 + `config.APP_VERSION`。
 - public 仓库脱敏：内网 IP 写 192.168.x.x，token 只存 settings 表，绝不入代码/文档。
 

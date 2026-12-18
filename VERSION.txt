@@ -44,6 +44,10 @@ Release: 2026-12-18
   config.APP_VERSION 由 v3.2 补正 v3.3（B 阶段遗漏）。
 - 判据：stall 零新增、首轮 prune 23.7s（与回填争锁，<900s）、WAL 归零、
   流式导出 2655 行与 count 一致。详见 docs/架构与运维_v3.3_2026-12-18.md 第六节。
+- 补漏（同日 12:08）：routes_stats.py 补 `from flask import request`——B3 拆分
+  遗漏导入致总览 6 个 /api/stats/* 端点 NameError 500；test_client 注入 session
+  实跑 10 端点全 200 JSON，生产浏览器复核全 200。教训：拆分后路由表对照不够，
+  必须全端点冒烟。
 
 # v3.2-hotfix2（2026-12-18）：WAL 到 GB 级 + prune 持锁误杀 + 任务 72 小时超时
 
