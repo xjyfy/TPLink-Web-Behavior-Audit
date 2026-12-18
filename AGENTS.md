@@ -33,6 +33,7 @@
 - Web：`app.py` 薄入口 + `webctx.py` 公共上下文 + `routes_*.py`；端点函数名即 url_for 名，不得改名。
 - `data/` 运行时（库/spool/日志，gitignore）；`tmp/` 临时脚本，完成后送回收站。
 - `config.py` **skip-worktree**：本机监听地址不入仓库，禁止提交本机版、禁止解除该标记。
+  `git update-index --cacheinfo` 会清掉 skip-worktree 位，用后必须 `--skip-worktree` 补回。
 
 ## 5. 规范
 - 提交：中文信息，版本前缀（如 v3.3-C）；源码必须与文档同提交（hook 拦截）。
