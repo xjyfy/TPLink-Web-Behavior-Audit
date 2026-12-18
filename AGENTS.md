@@ -54,6 +54,9 @@
 - `insert_many`：named 绑定字段必须齐全；module 为 behavior_ctl/web_usage 进 logs，其余进 sys_logs。
 - WAL 文件大小只是水位，欠账看 PASSIVE 帧数；只读连接跑 wal_checkpoint 报 disk I/O 属预期。
 - 守卫三态：持锁者 prune/backfill/import 放宽 900s；跨进程持锁登记不共享，外部脚本长持锁会触发 ingestd 自杀重启（spool 兜底不丢）。
+- 大库 VACUUM 会留下等量 WAL：收官必须 `wal_checkpoint(TRUNCATE)`；若 WAL 待恢复又遇
+  ingestd 卡死守卫自杀重启，恢复会永远重来（app.py 报 locked 重启风暴）→ 重挂 `data/MAINTENANCE`
+  挡住在库写入方，独占归档完再删标志（详见架构文档 §5 坑11）。
 - 服务必须由 SYSTEM 计划任务派生，禁止由豆包进程派生（全局偏好）。
 - 维护门标志用完必须删除，否则 web/ingest 永久 idle；VACUUM 前确认无其他库连接（含只读）。
 
