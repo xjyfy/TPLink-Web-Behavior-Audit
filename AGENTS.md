@@ -4,10 +4,10 @@
 > 详细架构/运维/坑位：`docs/架构与运维_v3.3_2026-12-18.md`（本文件只放摘要+链接）。
 
 ## 1. 意图与边界
-- 做什么：TP-Link 路由器 syslog 采集（UDP 514）+ Web 审计后台（TCP 8080），生产机 DESKTOP-6OETTVD。
+- 做什么：TP-Link 路由器 syslog 采集（UDP 514）+ Web 审计后台（TCP 8080），生产机为 Windows 虚机（主机名不入仓库）。
 - **不做什么**：不换数据库（SQLite 在此量级够用，迁移 PG/MySQL 已被否决）；不做通用日志平台；
   不引入外网运行时依赖（PSL 离线、图标代理走 settings）。
-- 运行环境：Windows，Python 3.11.9（`C:\Users\tplink\AppData\Local\Programs\Python\Python311`），
+- 运行环境：Windows，Python 3.11.9（官方安装版，路径见本机环境），
   SQLite 3.45.1（**不支持 DELETE...LIMIT**）；git 在 `C:\Program Files\Git\cmd\git.exe`（不在 PATH）。
 
 ## 2. 技术契约
