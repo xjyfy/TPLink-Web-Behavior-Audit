@@ -17,4 +17,6 @@ from .ingest import insert_many, _agg_insert_many
 from .query import *
 from .lookup import *
 from .admin import *
+from .settings import *
 from .maint import *
+from .backfill import *

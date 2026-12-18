@@ -233,6 +233,7 @@ def _backfill_chain():
 
 
 if __name__ == '__main__':
+    db.wait_maintenance_gate('ingest')
     db.init_db()
     db.start_checkpoint_thread()
     try:

@@ -9,3 +9,4 @@ _run_hidden.vbs
 *.bak
 *.zip
 tools/
+tmp/

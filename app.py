@@ -17,6 +17,7 @@ import routes_admin
 import routes_icons
 
 if __name__ == '__main__':
+    db.wait_maintenance_gate('web')
     db.init_db()
     print(f"[web] 后台地址 http://localhost:{config.WEB_PORT}")
     app.run(host=config.WEB_HOST, port=config.WEB_PORT, debug=False)

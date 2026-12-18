@@ -27,10 +27,13 @@
 | 索引 | 聚合 SQL 永久 `INDEXED BY idx_ts`；4 个冗余单列索引已删（v3.3-C） | ANALYZE 修误选（实测无效） |
 | WAL | commit 不做 checkpoint；独立线程 10s PASSIVE + prune 后 TRUNCATE | commit 内联 checkpoint |
 | 自启 | 唯一入口 `\SyslogWatchdog`（SYSTEM/PT0S）+ tools/setup_autostart.ps1（本机独有，不入仓库） | bat/vbs 多套启停（已退役） |
+| 分页 | logs 键集分页（before_id 游标栈）+ COUNT 60s TTL；sys_logs 小表保留 OFFSET（v3.4-P3） | 深 OFFSET 翻页 |
+| 停机维护 | data/MAINTENANCE 维护门：web/ingest 启动阶段 idle 不连库，外部独占 VACUUM；auto_vacuum=INCREMENTAL + prune 增量回收（v3.4-P9） | 杀进程停机（watchdog 5s 拉回） |
 
 ## 4. 目录约定
-- 数据层 `db/` 包（schema/core/ingest/query/lookup/admin/maint），对外 `db.X` 不变。
+- 数据层 `db/` 包（schema/core/ingest/query/lookup/admin/settings/maint/backfill），对外 `db.X` 不变。
 - Web：`app.py` 薄入口 + `webctx.py` 公共上下文 + `routes_*.py`；端点函数名即 url_for 名，不得改名。
+- 前端：`static/js/common.js` 公共 + 按页 js（dashboard/logs/syslog/export/hosts/devices），base.html 挂 common + `{% block scripts %}`；无构建链，全局作用域共享。
 - `data/` 运行时（库/spool/日志，gitignore）；`tmp/` 临时脚本，完成后送回收站。
 - `config.py` **skip-worktree**：本机监听地址不入仓库，禁止提交本机版、禁止解除该标记。
   `git update-index --cacheinfo` 会清掉 skip-worktree 位，用后必须 `--skip-worktree` 补回。
@@ -52,6 +55,7 @@
 - WAL 文件大小只是水位，欠账看 PASSIVE 帧数；只读连接跑 wal_checkpoint 报 disk I/O 属预期。
 - 守卫三态：持锁者 prune/backfill/import 放宽 900s；跨进程持锁登记不共享，外部脚本长持锁会触发 ingestd 自杀重启（spool 兜底不丢）。
 - 服务必须由 SYSTEM 计划任务派生，禁止由豆包进程派生（全局偏好）。
+- 维护门标志用完必须删除，否则 web/ingest 永久 idle；VACUUM 前确认无其他库连接（含只读）。
 
 ## 7. 源码地图
 - `receiver.py` UDP 收包→spool，零 DB；capture 分流在此。
@@ -61,7 +65,9 @@
 - `app.py` Web 入口；`webctx.py` app 对象/装饰器/TTL 缓存。
 - `routes_pages.py` `routes_stats.py` `routes_logs.py` `routes_admin.py` `routes_icons.py` 路由。
 - `db/schema.py` DDL；`db/core.py` 连接/写锁/WAL；`db/ingest.py` 批量入库+聚合增量。
-- `db/query.py` 统计只读+流式导出；`db/lookup.py` 页面 lookup；`db/admin.py` 管理写+settings；`db/maint.py` 迁移/回填/删除/prune。
+- `db/query.py` 统计只读+流式导出+keyset 分页；`db/lookup.py` 页面 lookup；`db/admin.py` 管理写。
+- `db/settings.py` settings/图标/域名缓存；`db/maint.py` 迁移/删除/prune/维护门；`db/backfill.py` 回填族。
+- `static/js/` 按页前端（common 公共）；`templates/` 按页挂 scripts 块。
 - `parser.py` 报文解析；`metrics.py` 主机指标；`domain_resolver.py` 网站名解析（token 在 settings）。
 - `config.py` 本机配置（skip-worktree）；自启注册脚本 tools/setup_autostart.ps1（gitignore，本机独有，不入仓库）。
 
@@ -74,6 +80,4 @@
 | 环境/部署 | `部署说明.md`、`README.md` | 引用已退役 bat/vbs |
 
 ## 9. 待定（未确认不得实施）
-- stop.bat 去留（已废弃且误杀全机 pythonw，建议回收站）。
-- data/hosts_note_*_20261028.csv 三份手工备份归档。
-- P9 VACUUM 停机窗口；P3 keyset 分页（建议缓做，需前端配合）。
+- 无（stop.bat 与 hosts_note 三份 CSV 已于 2026-12-18 送回收站；P9/P3/D5 与超行数拆分已在 v3.4 落地）。

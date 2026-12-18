@@ -41,11 +41,8 @@
       <span id="lastUpd" style="color:#2ea44f;font-size:12px"></span>
       <button id="firstBtn">首页</button>
       <button id="prevBtn">上一页</button>
-      <span id="pageInfo">第 1 / 1 页</span>
+      <span id="pageInfo">第 1 页</span>
       <button id="nextBtn">下一页</button>
-      <button id="lastBtn">末页</button>
-      <input id="jumpPage" type="number" min="1" placeholder="页码" style="width:60px;padding:3px;border:1px solid #ccc;border-radius:4px">
-      <button id="jumpBtn">跳转</button>
     </span>
   </div>
   <div class="tbl-wrap">
@@ -60,3 +57,4 @@
   </div>
 </div>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/logs.js') }}?v=1"></script>{% endblock %}

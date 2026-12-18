@@ -24,8 +24,10 @@ def api_logs():
     keyword = request.args.get('keyword') or None
     page = int(request.args.get('page', 1))
     size = int(request.args.get('size', 50))
-    total, rows = db.query_logs(start, end, host_ip, event_type,
-                               app_category, app_name, keyword, page, size)
+    before_id = request.args.get('before_id') or None
+    total, rows, next_before_id, has_more = db.query_logs(
+        start, end, host_ip, event_type, app_category, app_name, keyword,
+        page, size, before_id=before_id)
     note_map = db.host_note_map_by_ip()
     doms = [r.get('domain') for r in rows if r.get('domain')]
     sinfos = db.site_infos(doms)
@@ -34,7 +36,8 @@ def api_logs():
         info = sinfos.get(r.get('domain'))
         r['site_name'] = (info['site_name'] if info else '') or ''
         r['geo_tag'] = (info['geo_tag'] if info else '') or ''
-    return jsonify({'total': total, 'page': page, 'size': size, 'rows': rows})
+    return jsonify({'total': total, 'page': page, 'size': size, 'rows': rows,
+                    'next_before_id': next_before_id, 'has_more': has_more})
 
 
 # ---------- 设备管理日志 API ----------

@@ -123,15 +123,19 @@ def normalize_message(module, text):
 
 
 def _parse_rfc3164_ts(ts):
-    """'Oct 26 17:09:19' -> datetime（年份取当前年）。"""
+    """'Oct 26 17:09:19' -> datetime（年份取当前年；D5：12 月报文在 1 月收到属上一年）。"""
     m = re.match(r'^(\w{3})\s+(\d+)\s+(\d{2}):(\d{2}):(\d{2})$', ts.strip())
     if not m:
         return None
     mon = _MONTHS.get(m.group(1))
     if not mon:
         return None
+    now = datetime.now()
+    # RFC3164 不带年份：12 月的报文在 1 月收到/重放时属于上一年，
+    # 否则跨年窗口产生"未来时间戳"，污染趋势统计与保留期清理。
+    year = now.year - 1 if (mon == 12 and now.month == 1) else now.year
     try:
-        return datetime(datetime.now().year, mon, int(m.group(2)),
+        return datetime(year, mon, int(m.group(2)),
                        int(m.group(3)), int(m.group(4)), int(m.group(5)))
     except ValueError:
         return None

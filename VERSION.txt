@@ -1,5 +1,35 @@
-SyslogAudit v3.3
+SyslogAudit v3.4
 Release: 2026-12-18
+
+# v3.4（2026-12-18 下午）：超行数拆分 + P3 键集分页 + D5 跨年 + P9 停机 VACUUM + 清理
+
+## 拆分（用户授权）
+- static/app.js(729行) → static/js/ 七文件（common/dashboard/logs/syslog/export/hosts/devices），
+  base.html 挂 common + {% block scripts %}，六页面模板挂各自 js；full/users 内联自包含。
+- db/admin.py(434) → 拆出 db/settings.py(118)；db/maint.py(498) → 拆出 db/backfill.py(256)。
+- db/__init__ 增补 re-export，db.X 接口不变；全部源文件 <400 行警戒线。
+
+## P3 键集分页
+- query_logs 增 before_id 路径（id < 游标），保留 page/OFFSET 兼容；COUNT 60s TTL 缓存。
+- /api/logs 响应增 next_before_id/has_more；前端 logs 页游标栈（首页/上页/下页），
+  移除末页/跳页；默认窗口最近 24h；live 刷新重置游标。sys_logs 小表不动。
+
+## D5 跨年时间戳
+- parser RFC3164：日志月=12 且当前月=1 → 年份-1（1 月收 12 月报文不再未来时间戳）。
+
+## P9 停机维护门 + VACUUM
+- data/MAINTENANCE 标志：web/ingest 启动阶段 idle 不连库（watchdog 拉不死停机问题解），
+  receiver 继续写 spool 不丢；外部独占 auto_vacuum=INCREMENTAL + VACUUM；删标志自行续启。
+- prune 尾部 incremental_vacuum(1024) 增量回收空闲页。
+- VACUUM 回收结果与停机时长见 docs/架构与运维_v3.3_2026-12-18.md 第七节。
+
+## 清理与决策
+- hosts_note 三份 CSV + stop.bat 送回收站（stop.bat tracked，git 删除提交）。
+- sitename：口令哈希维持无盐 SHA-256（否决 pbkdf2）、仅本地仓库不上传 GitHub（入其 AGENTS）。
+
+## 验收
+- py_compile 10 文件；db 包 18 接口名；D5 单测（FakeDT 注入 2027-01）；
+  test_client 8 页面 + 18 API 全 200；模板无 app.js 残留；keyset 与 OFFSET 第二页逐 id 一致。
 
 # v3.3（2026-12-18）：全面审查后的止血修复 + 三进程架构改造
 

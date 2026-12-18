@@ -49,16 +49,51 @@ def _build_logs_where(start=None, end=None, host_ip=None, event_type=None,
     return w, params
 
 
+_COUNT_CACHE = {}          # (where, params) -> (monotonic_ts, count)；P3：COUNT 60s TTL
+_COUNT_TTL = 60.0
+
+
+def _logs_count(w, params):
+    """带 60s TTL 的 COUNT 缓存：翻页/实时刷新不再每次全量 COUNT（P3）。"""
+    key = (w, tuple(params))
+    now = time.time()
+    hit = _COUNT_CACHE.get(key)
+    if hit and now - hit[0] < _COUNT_TTL:
+        return hit[1]
+    c = _conn()
+    try:
+        n = c.execute(f"SELECT COUNT(*) n FROM logs {w}", params).fetchone()['n']
+    finally:
+        c.close()
+    if len(_COUNT_CACHE) > 64:
+        _COUNT_CACHE.clear()
+    _COUNT_CACHE[key] = (now, n)
+    return n
+
+
 def query_logs(start=None, end=None, host_ip=None, event_type=None,
-               app_category=None, app_name=None, keyword=None, page=1, size=50):
+               app_category=None, app_name=None, keyword=None, page=1, size=50,
+               before_id=None):
+    """日志分页。P3：before_id 键集分页（id < before_id），深翻不再 OFFSET 扫描；
+    不传 before_id 时保留 page/OFFSET 旧路径兼容外部调用。
+    返回 (total, rows, next_before_id, has_more)。"""
     w, params = _build_logs_where(start, end, host_ip, event_type,
                                   app_category, app_name, keyword)
+    total = _logs_count(w, params)
+    if before_id:
+        kw = (w + " AND id < ?") if w else "WHERE id < ?"
+        sql = f"SELECT * FROM logs {kw} ORDER BY id DESC LIMIT ?"
+        args = params + [int(before_id), size]
+    else:
+        sql = f"SELECT * FROM logs {w} ORDER BY id DESC LIMIT ? OFFSET ?"
+        args = params + [size, (page - 1) * size]
     c = _conn()
-    total = c.execute(f"SELECT COUNT(*) n FROM logs {w}", params).fetchone()['n']
-    rows = c.execute(f"""SELECT * FROM logs {w} ORDER BY id DESC LIMIT ? OFFSET ?""",
-                    params + [size, (page - 1) * size]).fetchall()
-    c.close()
-    return total, [dict(r) for r in rows]
+    try:
+        rows = [dict(r) for r in c.execute(sql, args).fetchall()]
+    finally:
+        c.close()
+    next_before_id = rows[-1]['id'] if rows else None
+    return total, rows, next_before_id, len(rows) == size
 
 
 # 导出行数硬上限：防止无条件全量导出把整机拖死（流式下内存安全，但磁盘/带宽仍要设限）
