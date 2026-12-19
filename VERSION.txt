@@ -25,7 +25,7 @@ Release: 2026-12-18
 
 ## 清理与决策
 - hosts_note 三份 CSV + stop.bat 送回收站（stop.bat tracked，git 删除提交）。
-- sitename：口令哈希维持无盐 SHA-256（否决 pbkdf2）、仅本地仓库不上传 GitHub（入其 AGENTS）。
+- sitename：口令哈希维持无盐 SHA-256（否决 pbkdf2）。仓库形态 **2026-12-19 起为 GitHub 私有 `xjyfy/sitename`**（原文“仅本地不上传”已作废，见其 AGENTS §1/§5）。
 
 ## 验收
 - py_compile 10 文件；db 包 18 接口名；D5 单测（FakeDT 注入 2027-01）；
