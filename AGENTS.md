@@ -53,6 +53,7 @@
 - `db._ro_conn()` 线程局部缓存连接，调用方不得 close。
 - `insert_many`：named 绑定字段必须齐全；module 为 behavior_ctl/web_usage 进 logs，其余进 sys_logs。
 - WAL 文件大小只是水位，欠账看 PASSIVE 帧数；只读连接跑 wal_checkpoint 报 disk I/O 属预期。
+- sitename 888 宕机不自愈：进程可能活着但不 LISTEN（会话派生孤儿）；须 `sitename\deploy.ps1` 注册 SiteNameService，恢复后重启 ingestd 才解解析熔断（架构文档坑 12）。
 - 守卫三态：持锁者 prune/backfill/import 放宽 900s；跨进程持锁登记不共享，外部脚本长持锁会触发 ingestd 自杀重启（spool 兜底不丢）。
 - 大库 VACUUM 会留下等量 WAL：收官必须 `wal_checkpoint(TRUNCATE)`；若 WAL 待恢复又遇
   ingestd 卡死守卫自杀重启，恢复会永远重来（app.py 报 locked 重启风暴）→ 重挂 `data/MAINTENANCE`
